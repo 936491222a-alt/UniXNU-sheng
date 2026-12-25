@@ -213,6 +213,27 @@ static void test_dpcd_and_edid(void)
     dpcd[2] = 0x82u; dpcd[1] = 0x00u;
     CHECK(sheng_dp_dpcd_parse(dpcd, &caps) == 0);
 
+    // DP 1.4 Extended Receiver Capability (0x02200) merge & fallback guards
+    uint8_t base_dpcd[16], ext_dpcd[16];
+    memset(base_dpcd, 0, sizeof(base_dpcd));
+    memset(ext_dpcd, 0, sizeof(ext_dpcd));
+    base_dpcd[0] = 0x11u; base_dpcd[1] = 0x0au; base_dpcd[2] = 0xc2u; base_dpcd[14] = 0x81u;
+    CHECK(sheng_dp_dpcd_has_ext_caps(base_dpcd) == 1); // DP 1.1 base with ext flag bit 7 must still probe 0x2200
+    base_dpcd[0] = 0x12u; base_dpcd[1] = 0x14u; base_dpcd[2] = 0xc2u; base_dpcd[14] = 0x01u;
+    CHECK(sheng_dp_dpcd_has_ext_caps(base_dpcd) == 0);
+    base_dpcd[14] = 0x81u; // bit 7: EXTENDED_RECEIVER_CAPABILITY_FIELD_PRESENT
+    CHECK(sheng_dp_dpcd_has_ext_caps(base_dpcd) == 1);
+    // Reject empty/corrupt or downgraded ext block without clobbering base
+    CHECK(sheng_dp_dpcd_merge_ext(base_dpcd, ext_dpcd) == 0);
+    ext_dpcd[0] = 0x11u; ext_dpcd[1] = 0x1eu; ext_dpcd[2] = 0xc2u;
+    CHECK(sheng_dp_dpcd_merge_ext(base_dpcd, ext_dpcd) == 0);
+    CHECK(base_dpcd[1] == 0x14u);
+    // Valid DP 1.4 HBR3 2-lane ext block upgrades base DPCD
+    ext_dpcd[0] = 0x14u; ext_dpcd[1] = 0x1eu; ext_dpcd[2] = 0xc2u; ext_dpcd[3] = 0x81u; ext_dpcd[5] = 0x01u; ext_dpcd[14] = 0x81u;
+    CHECK(sheng_dp_dpcd_merge_ext(base_dpcd, ext_dpcd) == 1);
+    CHECK(sheng_dp_dpcd_parse(base_dpcd, &caps) == 1);
+    CHECK(caps.rev == 0x14u && caps.max_link_rate_khz == 810000u && caps.max_lanes == 2u && caps.tps4_supported == 1u);
+
     // Build synthetic 256-byte EDID (Base + CEA-861 extension)
     uint8_t edid[256];
     memset(edid, 0, sizeof(edid));
@@ -324,7 +345,7 @@ static void test_phase2_link_math_and_training(void)
     CHECK(sheng_dp_choose_link_rate(&uhd, 4u, 810000u) == 540000u);
     CHECK(sheng_dp_choose_link_rate(&uhd, 2u, 810000u) == 810000u);
 
-    // Best mode picker under 2-lane HBR2 budget (540000*2/3.15 = 342857 kHz -> picks QHD, skips 4K60)
+    // Best mode picker under 2-lane HBR2 (356 MHz -> QHD), 2-lane HBR3 (534.65 MHz -> CVT-RB 4K60), and 4-lane HBR2 (4K60)
     struct ShengDpEdidInfo ed;
     memset(&ed, 0, sizeof(ed));
     ed.valid = 1u;
@@ -335,8 +356,15 @@ static void test_phase2_link_math_and_training(void)
     struct ShengDpTiming picked;
     CHECK(sheng_dp_pick_best_mode(&ed, 2u, 540000u, &picked) == 1);
     CHECK(picked.h_active == 2560u && picked.v_active == 1440u);
+    CHECK(sheng_dp_pick_best_mode(&ed, 2u, 810000u, &picked) == 1);
+    CHECK(picked.h_active == 3840u && picked.v_active == 2160u);
     CHECK(sheng_dp_pick_best_mode(&ed, 4u, 540000u, &picked) == 1);
     CHECK(picked.h_active == 3840u && picked.v_active == 2160u);
+    // CTA-861 594 MHz 4K60 exceeds 2-lane HBR3 capacity and must fall back to QHD
+    struct ShengDpEdidInfo ed_cta = ed;
+    ed_cta.modes[0].pixel_clock_khz = 594000u;
+    CHECK(sheng_dp_pick_best_mode(&ed_cta, 2u, 810000u, &picked) == 1);
+    CHECK(picked.h_active == 2560u && picked.v_active == 1440u);
 
     // Exact Linux mainline _dp_ctrl_calc_tu math across 1080p60, 1440p60/120/144, 4K60:
     // strictly enforces non-negative TU error (prevents DP TX FIFO overflow / vertical stripe).
@@ -352,6 +380,7 @@ static void test_phase2_link_math_and_training(void)
         {&qhd120,    540000u, 4u, 37u, 26u, 25u},
         {&qhd144,    540000u, 4u, 32u, 27u, 15u},
         {&uhd,       540000u, 4u, 36u, 27u, 18u},
+        {&uhd,       810000u, 2u, 32u, 32u, 12u},
     };
     struct ShengDpTuParams tu;
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
@@ -376,6 +405,7 @@ static void test_phase2_link_math_and_training(void)
         }
     }
     CHECK(sheng_dp_calc_tu(&fhd, 270000u, 2u, &tu) == 1 && tu.mvid == 18022u);
+    CHECK(sheng_dp_calc_tu(&uhd, 810000u, 2u, &tu) == 1 && tu.valid_boundary2 == 0x0023003fu && tu.mvid == 21572u);
     CHECK(sheng_dp_calc_tu(&uhd, 162000u, 2u, &tu) == 0);  // oversubscribed must fail
 
     // CR / EQ / swing-pre adjustment

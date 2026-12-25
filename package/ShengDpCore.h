@@ -770,8 +770,9 @@ static inline void sheng_dp_rational_approx(uint64_t num, uint64_t den,
 static inline uint32_t sheng_dp_max_pclk_for_link(uint32_t link_rate_khz, uint8_t lanes)
 {
     // 8b/10b link bandwidth: link_rate_khz is already symbol rate (kSym/s = kBytes/s per lane);
-    // 24bpp RGB uses 3 bytes/pixel; keep 5% margin (divide by 3.15).
-    return (uint32_t)(((uint64_t)link_rate_khz * (uint64_t)lanes * 1000ULL) / 3150ULL);
+    // 24bpp RGB uses 3 bytes/pixel; keep ~1% margin (divide by 3.03) so 2-lane HBR3 (540 MHz
+    // theoretical, 534.65 MHz budget) fits CVT-RB 3840x2160@60 (533.25 MHz) while rejecting 594 MHz.
+    return (uint32_t)(((uint64_t)link_rate_khz * (uint64_t)lanes * 1000ULL) / 3030ULL);
 }
 
 static inline uint32_t sheng_dp_choose_link_rate(const struct ShengDpTiming *m,
@@ -1170,6 +1171,23 @@ static inline int sheng_dp_dpcd_parse(const uint8_t dpcd[16], struct ShengDpDpcd
     out->tps4_supported = (dpcd[3] >> 7) & 1u;
     out->downspread = dpcd[3] & 1u;
     out->downstream_present = dpcd[5] & 1u;
+    return 1;
+}
+
+// DP 1.4a §2.9.3.2 & Linux drm_dp_read_dpcd_caps(): DPCD 0x0000E bit 7 advertises
+// Extended Receiver Capability at 0x02200..0x0220F (even when base rev reports 0x11).
+static inline int sheng_dp_dpcd_has_ext_caps(const uint8_t dpcd[16])
+{
+    return (dpcd != NULL && dpcd[0] != 0u && (dpcd[14] & 0x80u) != 0u) ? 1 : 0;
+}
+
+static inline int sheng_dp_dpcd_merge_ext(uint8_t base[16], const uint8_t ext[16])
+{
+    struct ShengDpDpcdCaps ext_caps;
+    if (!base || !ext) return 0;
+    if (!sheng_dp_dpcd_parse(ext, &ext_caps)) return 0;
+    if (ext[0] < base[0]) return 0;
+    memcpy(base, ext, 16u);
     return 1;
 }
 

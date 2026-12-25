@@ -1551,6 +1551,16 @@ bool runDpDiscoveryLocked(ShengDpState *st, bool fourLane, bool reverse, bool hp
     clearSinkInfo(st);
 
     if (dpcdRead(st, 0x00000u, st->dpcdRaw, sizeof(st->dpcdRaw))) {
+        if (sheng_dp_dpcd_has_ext_caps(st->dpcdRaw)) {
+            uint8_t ext[16] = {};
+            if (dpcdRead(st, 0x02200u, ext, sizeof(ext))) {
+                const int merged = sheng_dp_dpcd_merge_ext(st->dpcdRaw, ext);
+                IOLog("sheng dp: ext dpcd 0x2200 merged=%d r%x/bw=%#x/ln=%#x/m=%#x\n",
+                      merged, ext[0], ext[1], ext[2], ext[3]);
+            } else {
+                IOLog("sheng dp: ext dpcd 0x2200 read failed, falling back to base\n");
+            }
+        }
         st->snap.dpcd_ok = sheng_dp_dpcd_parse(st->dpcdRaw, &st->snap.dpcd) ? 1u : 0u;
         uint8_t sc = 0u;
         if (dpcdRead(st, 0x00200u, &sc, 1u)) st->snap.sink_count = sc & 0x3fu;
