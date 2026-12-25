@@ -112,6 +112,7 @@ struct ShengDpState {
     uint8_t laneMap; // SHENG_DP_LANE_MAP_STRAIGHT (0xe4) or REVERSED (0x1b)
     unsigned modeIdx;
     int lastCtrl;
+    uint32_t rateCapKhz;     // ceiling enforced after a higher link rate fails training on this attach
 
     uint32_t irqWaitedMs;    // how long an HPD pulse has been looked at without a verdict, 0 none pending
     bool dpuRestarting;      // the display stopped its scanout to start it again in another mode
@@ -1145,7 +1146,8 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
     const uint32_t prevRate = st->snap.link_rate_khz;
     uint32_t rate = prevRate;
     if (mode.pixel_clock_khz > sheng_dp_max_pclk_for_link(prevRate, st->snap.link_lanes)) {
-        const uint32_t dpcdMax = st->snap.dpcd.max_link_rate_khz;
+        uint32_t dpcdMax = st->snap.dpcd.max_link_rate_khz;
+        if (st->rateCapKhz && st->rateCapKhz < dpcdMax) dpcdMax = st->rateCapKhz;
         const uint32_t needRate = sheng_dp_choose_link_rate(&mode, st->snap.link_lanes, dpcdMax);
         if (needRate > prevRate && needRate <= dpcdMax) rate = needRate;
     }
@@ -1153,6 +1155,10 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
         const uint8_t lanes = st->snap.link_lanes;
         const bool rev = st->snap.reverse != 0u;
         if (!dpTrainAt(st, rate, lanes, rev)) {
+            if (rate > prevRate) {
+                st->rateCapKhz = prevRate;
+                IOLog("sheng dp: rate upshift %u->%u failed, capping at %u\n", prevRate, rate, prevRate);
+            }
             if (rate != prevRate) (void)dpTrainAt(st, prevRate, lanes, rev);
             return false;
         }
@@ -1349,7 +1355,8 @@ bool trainAndStartLocked(ShengDpState *st, bool fourLane, bool reverse, bool ena
     if (!st->snap.dpcd_ok) return false;
     const uint8_t phyMaxLanes = fourLane ? 4u : 2u;
     const uint8_t availLanes = (st->snap.dpcd.max_lanes < phyMaxLanes) ? st->snap.dpcd.max_lanes : phyMaxLanes;
-    const uint32_t maxRate = st->snap.dpcd.max_link_rate_khz ? st->snap.dpcd.max_link_rate_khz : 270000u;
+    uint32_t maxRate = st->snap.dpcd.max_link_rate_khz ? st->snap.dpcd.max_link_rate_khz : 270000u;
+    if (st->rateCapKhz && st->rateCapKhz < maxRate) maxRate = st->rateCapKhz;
 
     ShengDpTiming mode;
     if (st->snap.edid.valid && st->modeIdx < st->snap.edid.mode_count &&
@@ -1386,6 +1393,14 @@ bool trainAndStartLocked(ShengDpState *st, bool fourLane, bool reverse, bool ena
         IOLog("sheng dp: link train failed rate=%u lanes=%u map=%x cr=%u eq=%u\n",
               prefRate, availLanes, st->laneMap, st->snap.cr_ok, st->snap.eq_ok);
         return false;
+    }
+
+    // If preferred higher link rate failed and we fell back, cap mode exposure to the trained ceiling.
+    if (st->snap.link_rate_khz < prefRate &&
+        (!st->rateCapKhz || st->snap.link_rate_khz < st->rateCapKhz)) {
+        st->rateCapKhz = st->snap.link_rate_khz;
+        IOLog("sheng dp: trained fallback %u < %u, capping link rate at %u\n",
+              st->snap.link_rate_khz, prefRate, st->rateCapKhz);
     }
 
     // Re-check chosen mode against actual trained link capacity.
@@ -1445,6 +1460,7 @@ void teardownDpLocked(ShengDpState *st, bool usbOnly, bool reverse, bool sendSin
     }
     if (&qcom_qmp_set_dp_mode) (void)qcom_qmp_set_dp_mode(false, false, reverse);
     clearSinkInfo(st);
+    st->rateCapKhz = 0u;
     st->appliedActive = false;
     st->irqWaitedMs = 0u;
     st->dpuRestarting = false;
@@ -1551,12 +1567,15 @@ bool runDpDiscoveryLocked(ShengDpState *st, bool fourLane, bool reverse, bool hp
     clearSinkInfo(st);
 
     if (dpcdRead(st, 0x00000u, st->dpcdRaw, sizeof(st->dpcdRaw))) {
+        IOLog("sheng dp: base dpcd r%x/bw=%#x/ln=%#x/m=%#x/ds=%#x/rd=%#x\n",
+              st->dpcdRaw[0], st->dpcdRaw[1], st->dpcdRaw[2],
+              st->dpcdRaw[3], st->dpcdRaw[5], st->dpcdRaw[14]);
         if (sheng_dp_dpcd_has_ext_caps(st->dpcdRaw)) {
             uint8_t ext[16] = {};
             if (dpcdRead(st, 0x02200u, ext, sizeof(ext))) {
                 const int merged = sheng_dp_dpcd_merge_ext(st->dpcdRaw, ext);
-                IOLog("sheng dp: ext dpcd 0x2200 merged=%d r%x/bw=%#x/ln=%#x/m=%#x\n",
-                      merged, ext[0], ext[1], ext[2], ext[3]);
+                IOLog("sheng dp: ext dpcd 0x2200 merged=%d r%x/bw=%#x/ln=%#x/m=%#x/ds=%#x/rd=%#x\n",
+                      merged, ext[0], ext[1], ext[2], ext[3], ext[5], ext[14]);
             } else {
                 IOLog("sheng dp: ext dpcd 0x2200 read failed, falling back to base\n");
             }
@@ -2033,7 +2052,8 @@ uint32_t sheng_dp_max_pclk_khz(void) {
     if (!st || !st->lock) return 0u;
     IOLockLock(st->lock);
     const uint8_t lanes = st->snap.link_lanes ? st->snap.link_lanes : (st->snap.four_lane ? 4u : 2u);
-    const uint32_t maxRate = st->snap.dpcd.max_link_rate_khz ? st->snap.dpcd.max_link_rate_khz : st->snap.link_rate_khz;
+    uint32_t maxRate = st->snap.dpcd.max_link_rate_khz ? st->snap.dpcd.max_link_rate_khz : st->snap.link_rate_khz;
+    if (st->rateCapKhz && st->rateCapKhz < maxRate) maxRate = st->rateCapKhz;
     const uint32_t cap = sheng_dp_max_pclk_for_link(maxRate, lanes);
     IOLockUnlock(st->lock);
     return cap;
@@ -2046,7 +2066,7 @@ bool sheng_dp_dpu_start(const struct ShengDpTiming *mode, uint32_t iova, uint32_
     const bool restart = st->dpuActive || st->dpuRestarting;
     const bool ok = dpDpuStartLocked(st, *mode, iova, stride, solid_black);
     st->dpuRestarting = false;
-    if (!ok && restart) st->dirty = true;   // no picture any more: the worker finds the display again
+    if (!ok && (restart || st->snap.dp_active != 0u)) st->dirty = true; // recover at capped link rate if start/upshift failed
     if (ok) {
         st->keepMode = *mode;
         memcpy(st->keepEdid, st->edidRaw, sizeof(st->keepEdid));

@@ -1187,6 +1187,10 @@ static inline int sheng_dp_dpcd_merge_ext(uint8_t base[16], const uint8_t ext[16
     if (!base || !ext) return 0;
     if (!sheng_dp_dpcd_parse(ext, &ext_caps)) return 0;
     if (ext[0] < base[0]) return 0;
+    // Reject bogus/0xff rate codes and non-power-of-two lane counts (e.g. 3) from corrupt AUX reads.
+    const uint8_t bw = ext[1];
+    if (bw != 0x06u && bw != 0x0au && bw != 0x14u && bw != 0x1eu) return 0;
+    if (ext_caps.max_lanes != 1u && ext_caps.max_lanes != 2u && ext_caps.max_lanes != 4u) return 0;
     memcpy(base, ext, 16u);
     return 1;
 }

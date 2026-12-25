@@ -223,9 +223,13 @@ static void test_dpcd_and_edid(void)
     CHECK(sheng_dp_dpcd_has_ext_caps(base_dpcd) == 0);
     base_dpcd[14] = 0x81u; // bit 7: EXTENDED_RECEIVER_CAPABILITY_FIELD_PRESENT
     CHECK(sheng_dp_dpcd_has_ext_caps(base_dpcd) == 1);
-    // Reject empty/corrupt or downgraded ext block without clobbering base
+    // Reject empty/corrupt, downgraded, bogus rate (0xff), or non-power-of-two lanes (3) without clobbering base
     CHECK(sheng_dp_dpcd_merge_ext(base_dpcd, ext_dpcd) == 0);
     ext_dpcd[0] = 0x11u; ext_dpcd[1] = 0x1eu; ext_dpcd[2] = 0xc2u;
+    CHECK(sheng_dp_dpcd_merge_ext(base_dpcd, ext_dpcd) == 0);
+    ext_dpcd[0] = 0x14u; ext_dpcd[1] = 0xffu; ext_dpcd[2] = 0xc2u;
+    CHECK(sheng_dp_dpcd_merge_ext(base_dpcd, ext_dpcd) == 0);
+    ext_dpcd[0] = 0x14u; ext_dpcd[1] = 0x1eu; ext_dpcd[2] = 0xc3u; // 3 lanes invalid
     CHECK(sheng_dp_dpcd_merge_ext(base_dpcd, ext_dpcd) == 0);
     CHECK(base_dpcd[1] == 0x14u);
     // Valid DP 1.4 HBR3 2-lane ext block upgrades base DPCD
