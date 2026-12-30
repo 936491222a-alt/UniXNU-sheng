@@ -7,28 +7,48 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+STATUS=0
+
 /bin/echo "正在停止 ShengTabletUI ..."
-/usr/bin/pkill -x ShengTabletUI 2>/dev/null || true
-/usr/bin/pkill -9 -x ShengTabletUI 2>/dev/null || true
+if /usr/bin/pgrep -x ShengTabletUI >/dev/null 2>&1; then
+    /usr/bin/pkill -x ShengTabletUI || STATUS=1
+    sleep 1
+    if /usr/bin/pgrep -x ShengTabletUI >/dev/null 2>&1; then
+        /usr/bin/pkill -9 -x ShengTabletUI || STATUS=1
+    fi
+fi
 
 # Remove LaunchAgent from every logged-in / background GUI session that might hold it.
-for uid in $( (/usr/bin/id -u unixnu 2>/dev/null; /usr/bin/stat -f '%u' /dev/console 2>/dev/null; /usr/bin/dscl . -list /Users UniqueID 2>/dev/null | /usr/bin/awk '$2 ~ /^[0-9]+$/ && $2 >= 500 {print $2}'; echo 0) | /usr/bin/sort -u ); do
-    /bin/launchctl bootout "gui/${uid}/org.unixnu.sheng-tablet-ui" 2>/dev/null || true
-    /bin/launchctl enable "gui/${uid}/org.unixnu.sheng-tablet-ui" 2>/dev/null || true
+UID_LIST=$( (
+    /usr/bin/id -u unixnu 2>/dev/null || true
+    /usr/bin/stat -f '%u' /dev/console 2>/dev/null || true
+    /usr/bin/dscl . -list /Users UniqueID | /usr/bin/awk '$2 ~ /^[0-9]+$/ && $2 >= 500 {print $2}'
+    echo 0
+) | /usr/bin/sort -u )
+for uid in $UID_LIST; do
+    if /bin/launchctl print "gui/${uid}/org.unixnu.sheng-tablet-ui" >/dev/null 2>&1; then
+        /bin/launchctl bootout "gui/${uid}/org.unixnu.sheng-tablet-ui" || STATUS=1
+        /bin/launchctl enable "gui/${uid}/org.unixnu.sheng-tablet-ui" || STATUS=1
+    fi
 done
 
-/bin/rm -f /Library/LaunchAgents/org.unixnu.sheng-tablet-ui.plist
-/bin/rm -rf /Applications/ShengTabletUI.app
-/bin/rm -f /usr/local/bin/sheng-hid-probe /usr/local/bin/sheng-hid-probe-ent
-/bin/rm -f /Library/Preferences/com.apple.keyboardtype.plist~
+/bin/rm -f /Library/LaunchAgents/org.unixnu.sheng-tablet-ui.plist || STATUS=1
+/bin/rm -rf /Applications/ShengTabletUI.app || STATUS=1
+/bin/rm -f /usr/local/bin/sheng-hid-probe /usr/local/bin/sheng-hid-probe-ent || STATUS=1
+/bin/rm -f /Library/Preferences/com.apple.keyboardtype.plist~ || STATUS=1
 
 # Keep custom UserDefaults harmless, remove app support artifacts.
 for home in /Users/*; do
     [ -d "$home/Library/Preferences" ] || continue
-    /bin/rm -f "$home/Library/Preferences/org.unixnu.sheng-tablet-ui.plist" 2>/dev/null || true
+    /bin/rm -f "$home/Library/Preferences/org.unixnu.sheng-tablet-ui.plist" || STATUS=1
 done
 
-/bin/rm -rf /Library/ShengTabletUI
+/bin/rm -rf /Library/ShengTabletUI || STATUS=1
+
+if [ "$STATUS" -ne 0 ]; then
+    /bin/echo "卸载过程中存在错误，请检查上方输出。" >&2
+    exit "$STATUS"
+fi
 
 /bin/echo "已卸载 ShengTabletUI（虚拟键盘 App、LaunchAgent 与辅助命令行工具均已移除）。"
 /bin/echo "注：/Library/Preferences/com.apple.keyboardtype.plist 中针对虚拟键盘的键值保留无副作用。"

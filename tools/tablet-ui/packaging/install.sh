@@ -21,8 +21,10 @@ PLIST_DST="/Library/LaunchAgents/${LABEL}.plist"
 
 echo "==> [1/5] Installing ${APP_NAME} to /Applications"
 if [ -d "/Applications/$APP_NAME" ]; then
-    /usr/bin/pkill -x ShengTabletUI 2>/dev/null || true
-    sleep 1
+    if /usr/bin/pgrep -x ShengTabletUI >/dev/null 2>&1; then
+        /usr/bin/pkill -x ShengTabletUI
+        sleep 1
+    fi
     /bin/rm -rf "/Applications/$APP_NAME"
 fi
 /usr/bin/ditto "$HERE/$APP_NAME" "/Applications/$APP_NAME"
@@ -36,12 +38,20 @@ echo "==> [2/5] Installing probe tool to /usr/local/bin"
 
 echo "==> [3/5] Configuring keyboardtype and default vkbd backend"
 KBPLIST=/Library/Preferences/com.apple.keyboardtype.plist
-/usr/libexec/PlistBuddy -c 'Add :keyboardtype dict' "$KBPLIST" 2>/dev/null || true
-/usr/libexec/PlistBuddy -c 'Delete :keyboardtype:1-1575-0' "$KBPLIST" 2>/dev/null || true
-/usr/libexec/PlistBuddy -c 'Add :keyboardtype:1-1575-0 integer 40' "$KBPLIST" 2>/dev/null || \
+if ! /usr/libexec/PlistBuddy -c 'Print :keyboardtype' "$KBPLIST" >/dev/null 2>&1; then
+    /usr/libexec/PlistBuddy -c 'Add :keyboardtype dict' "$KBPLIST"
+fi
+if /usr/libexec/PlistBuddy -c 'Print :keyboardtype:1-1575-0' "$KBPLIST" >/dev/null 2>&1; then
     /usr/libexec/PlistBuddy -c 'Set :keyboardtype:1-1575-0 40' "$KBPLIST"
-/usr/bin/pkill -x KeyboardSetupAssistant 2>/dev/null || true
-/usr/bin/defaults delete "$LABEL" ShengKeyboardBackend 2>/dev/null || true
+else
+    /usr/libexec/PlistBuddy -c 'Add :keyboardtype:1-1575-0 integer 40' "$KBPLIST"
+fi
+if /usr/bin/pgrep -x KeyboardSetupAssistant >/dev/null 2>&1; then
+    /usr/bin/pkill -x KeyboardSetupAssistant
+fi
+if /usr/bin/defaults read "$LABEL" ShengKeyboardBackend >/dev/null 2>&1; then
+    /usr/bin/defaults delete "$LABEL" ShengKeyboardBackend
+fi
 
 echo "==> [4/5] Installing LaunchAgent ($PLIST_DST)"
 /usr/bin/install -m 644 -o root -g wheel "$HERE/$LABEL.plist" "$PLIST_DST"
@@ -55,11 +65,15 @@ CONSOLE_USER=$(/usr/bin/stat -f %Su /dev/console 2>/dev/null || echo "")
 CONSOLE_UID=""
 if [ "$CONSOLE_USER" != "root" ] && [ -n "$CONSOLE_USER" ]; then
     CONSOLE_UID=$(/usr/bin/id -u "$CONSOLE_USER")
-    /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/defaults delete "$LABEL" ShengKeyboardBackend 2>/dev/null || true
+    if /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/defaults read "$LABEL" ShengKeyboardBackend >/dev/null 2>&1; then
+        /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/defaults delete "$LABEL" ShengKeyboardBackend
+    fi
     /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/defaults write "$LABEL" ShengKeyboardBackend -string vkbd
 fi
 ACTIVE_GUI_UID="${CONSOLE_UID:-0}"
-/usr/bin/pkill -x ShengTabletUI 2>/dev/null || true
+if /usr/bin/pgrep -x ShengTabletUI >/dev/null 2>&1; then
+    /usr/bin/pkill -x ShengTabletUI
+fi
 # bootout marks the label disabled in disabled.<uid>.plist, so always run enable AFTER bootout/bootstrap
 # for every user domain and gui/0; otherwise future cold boots and loginwindow sessions skip auto-load.
 UID_LIST=$( (
@@ -77,13 +91,15 @@ for u in $UID_LIST; do
         fi
     done
     [ -n "$uh" ] && /bin/rm -f "$uh/Library/LaunchAgents/$LABEL.plist"
-    /bin/launchctl bootout "gui/$u/$LABEL" 2>/dev/null || true
+    if /bin/launchctl print "gui/$u/$LABEL" >/dev/null 2>&1; then
+        /bin/launchctl bootout "gui/$u/$LABEL"
+    fi
     if [ "$u" = "$ACTIVE_GUI_UID" ] || /bin/launchctl print "gui/$u" >/dev/null 2>&1; then
         /bin/launchctl enable "gui/$u/$LABEL"
         /bin/launchctl bootstrap "gui/$u" "$PLIST_DST"
         /bin/launchctl enable "gui/$u/$LABEL"
     else
-        /bin/launchctl enable "gui/$u/$LABEL" 2>/dev/null || echo "WARN: launchctl enable gui/$u/$LABEL skipped (session inactive)" >&2
+        /bin/launchctl enable "gui/$u/$LABEL" || echo "WARN: launchctl enable gui/$u/$LABEL skipped (session inactive)" >&2
     fi
 done
 /bin/rm -f /tmp/sheng-tablet-ui.log /tmp/sheng-tablet-ui.err
