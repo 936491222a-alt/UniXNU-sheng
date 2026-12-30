@@ -152,6 +152,7 @@ jobs:
           CFG_DIR=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k" || echo "sheng_macos")
           DEFCONFIG=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k_defconfig" || echo "sheng_macos_defconfig")
           {
+            echo "core_repo=$CORE_REPO"
             echo "core_ref=$CORE_REF"
             echo "nativemetal_ref=$NATIVEMETAL_REF"
             echo "uefi_ref=$UEFI_REF"
@@ -163,7 +164,7 @@ jobs:
       - name: Check out core sources
         uses: actions/checkout@v4
         with:
-          repository: ${{ inputs.core_repo }}
+          repository: ${{ steps.refs.outputs.core_repo }}
           ref: ${{ steps.refs.outputs.core_ref }}
           path: UniXNU
           submodules: recursive

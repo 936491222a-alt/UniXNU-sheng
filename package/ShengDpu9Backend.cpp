@@ -2674,7 +2674,7 @@ static bool dpu9SetRefreshRate(void *ctx, uint32_t hz) {
 
     const uint32_t oldHz = st->refreshHz;
     const bool switching = (hz != oldHz) || st->refreshFault;
-    const bool frcGroupChanged = (hz != oldHz) && refreshFrcGroup(oldHz) != refreshFrcGroup(hz);
+    const bool frcGroupChanged = st->refreshFault || (refreshFrcGroup(oldHz) != refreshFrcGroup(hz));
 
     bool ok = true;
     uint32_t err = 0u;
