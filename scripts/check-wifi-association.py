@@ -70,7 +70,7 @@ static bool copy_fault, gUserJoin, gKeepJoin, had_bssid, had_key;
 struct AuthState { uint32_t authUpper; bool externalEap; bool keyed; };
 static uint64_t gAuthState;
 static uint64_t gDisconnectGen;
-static int ent_calls, pmk_calls, pmk_error;
+static int ent_calls, sae_calls, pmk_calls, pmk_error;
 static uint8_t last_pmk[32];
 enum class MockBssMode { None, Open, Enterprise8021x, ProtectedPsk, ProtectedSae, MalformedRsn, TruncatedIe, StaleEnterprise8021x };
 static MockBssMode mock_bss_mode = MockBssMode::None;
@@ -227,6 +227,16 @@ static int nw_wifi_connect_mock(const uint8_t *ssid, size_t length, const uint8_
     return connect_error;
 }
 #define nw_wifi_connect nw_wifi_connect_mock
+extern "C" int nw_wifi_connect_sae(const uint8_t *ssid, size_t length, const uint8_t *bssid,
+                                   const char *key, size_t key_length) {
+    ++sae_calls; seen_ssid_length = length; seen_key_length = key_length;
+    assert(ssid && length <= sizeof seen_ssid && key && key_length >= 8 && key_length <= sizeof seen_key);
+    memcpy(seen_ssid, ssid, length); had_bssid = bssid != nullptr; had_key = true;
+    if (bssid) memcpy(seen_bssid, bssid, 6);
+    memcpy(seen_key, key, key_length);
+    if (!connect_error) physical.state = NW_STA_AUTH;
+    return connect_error;
+}
 '''
 fixtures = r'''
 static uint8_t wire[656];
@@ -501,31 +511,31 @@ int main() {
             memcpy(reinterpret_cast<uint8_t *>(krq_bad.req_data) + 12, &bad_keyed_auth, 4);
             assert(associate(krq_bad) == EINVAL && calls == 0 && ent_calls == 0);
         }
-        // Keyed join: WPA2-PSK (0x10) with cipher 6 PMK succeeds; SAE-only (0x200) MUST reject cipher 6 PMK,
-        // accept cipher 10 passphrase on SAE BSS, and reject PSK-only BSS downgrade.
+        // Keyed join: WPA2-PSK (0x10) with cipher 6 PMK succeeds via nw_wifi_connect; SAE-only (0x200) MUST reject cipher 6 PMK,
+        // reject PSK-only BSS downgrade, and dispatch exclusively via nw_wifi_connect_sae (never nw_wifi_connect).
         {
-            calls = 0; ent_calls = 0;
+            calls = 0; sae_calls = 0; ent_calls = 0;
             uint32_t auth_psk = 0x10u;
             apple80211req krq_psk = fixture(656, 32, 6);
             memcpy(reinterpret_cast<uint8_t *>(krq_psk.req_data) + 12, &auth_psk, 4);
-            assert(associate(krq_psk) == 0 && calls == 1 && ent_calls == 0 && !load_auth_state().externalEap);
+            assert(associate(krq_psk) == 0 && calls == 1 && sae_calls == 0 && ent_calls == 0 && !load_auth_state().externalEap);
 
-            calls = 0; ent_calls = 0;
+            calls = 0; sae_calls = 0; ent_calls = 0;
             uint32_t auth_sae = 0x200u;
             apple80211req krq_sae_pmk = fixture(656, 32, 6);
             memcpy(reinterpret_cast<uint8_t *>(krq_sae_pmk.req_data) + 12, &auth_sae, 4);
-            assert(associate(krq_sae_pmk) == EINVAL && calls == 0);
+            assert(associate(krq_sae_pmk) == EINVAL && calls == 0 && sae_calls == 0);
 
             // SAE-only with passphrase against PSK-only BSS must fail EINVAL.
-            calls = 0; mock_bss_count = 1; mock_bss_mode = MockBssMode::ProtectedPsk;
+            calls = 0; sae_calls = 0; mock_bss_count = 1; mock_bss_mode = MockBssMode::ProtectedPsk;
             apple80211req krq_sae_pass = fixture(656, 12, 10);
             memset(wire + 0x4c, 's', 12);
             memcpy(reinterpret_cast<uint8_t *>(krq_sae_pass.req_data) + 12, &auth_sae, 4);
-            assert(associate(krq_sae_pass) == EINVAL && calls == 0);
+            assert(associate(krq_sae_pass) == EINVAL && calls == 0 && sae_calls == 0);
 
-            // SAE-only with passphrase against SAE BSS succeeds.
+            // SAE-only with passphrase against SAE BSS succeeds via nw_wifi_connect_sae (not nw_wifi_connect).
             mock_bss_mode = MockBssMode::ProtectedSae;
-            assert(associate(krq_sae_pass) == 0 && calls == 1 && !load_auth_state().externalEap);
+            assert(associate(krq_sae_pass) == 0 && calls == 0 && sae_calls == 1 && !load_auth_state().externalEap);
             mock_bss_count = 0; mock_bss_mode = MockBssMode::None;
         }
 

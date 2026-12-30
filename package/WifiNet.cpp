@@ -36,6 +36,7 @@ extern "C" {
 #include <sys/systm.h>
 #include <stdarg.h>
 #include "nw_abi.h"
+extern "C" int nw_wifi_connect_sae(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen) __attribute__((weak_import));
 extern "C" int nw_wifi_connect_enterprise(const uint8_t *ssid, size_t len, const uint8_t *bssid) __attribute__((weak_import));
 extern "C" int nw_wifi_set_pmk(const uint8_t *pmk, size_t len) __attribute__((weak_import));
 #include "nw_control_endpoint.h"
@@ -277,11 +278,10 @@ void post_association_result() {
     post_event(kEvAssocDone, &event, sizeof event);
   } else post_event(kEvAssocDone, nullptr, 0);
 }
-void disconnect_user() {
+void disconnect_user_locked() {
   // The unattended test join (wifi-aj=2) keeps its network: the wireless daemon, which did not make this association, asks to
   // leave it within seconds (run108: joined three times, "link lost: reason 3" four times, no address).
   if (gKeepJoin) { log(6, "wifi-net: a disconnect request is not carried out (wifi-aj=2)"); return; }
-  StateLockGuard guard(gLock);
   const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
   __atomic_store_n(&gUserJoin, true, __ATOMIC_RELEASE);
   __atomic_store_n(&gLinkSuppressed, true, __ATOMIC_RELEASE);
@@ -295,6 +295,10 @@ void disconnect_user() {
   log(6, "wifi-net: explicit link down");
   post_link_down(false, 0);
   if (pending) post_association_result();
+}
+void disconnect_user() {
+  StateLockGuard guard(gLock);
+  disconnect_user_locked();
 }
 int wait_teardown() {
   sheng_wifi_wake();
@@ -945,7 +949,33 @@ int apple80211(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; __atomic_store_n(&gUserJoin, true, __ATOMIC_RELEASE); nw_wifi_status raw; nw_wifi_status_get(&raw); const bool curPower = __atomic_load_n(&gPower, __ATOMIC_ACQUIRE); if (next == curPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } __atomic_store_n(&gPower, next, __ATOMIC_RELEASE); log(6, "wifi-net: power set %u", in[2]); if (!next) { disconnect_user(); clear_auth_state(); __atomic_fetch_add(&gDisconnectGen, 1ULL, __ATOMIC_ACQ_REL); } nw_wifi_power(next); if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(next ? 1 : 0); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: {
+      uint32_t in[6];
+      if (copy_in(rq, in, sizeof in)) return EFAULT;
+      const bool next = in[2] != 0;
+      bool changed = false;
+      {
+        StateLockGuard guard(gLock);
+        __atomic_store_n(&gUserJoin, true, __ATOMIC_RELEASE);
+        nw_wifi_status raw; nw_wifi_status_get(&raw);
+        const bool curPower = __atomic_load_n(&gPower, __ATOMIC_ACQUIRE);
+        if (next == curPower && (!next || raw.state != NW_STA_OFF)) {
+          log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state);
+        } else {
+          __atomic_store_n(&gPower, next, __ATOMIC_RELEASE);
+          log(6, "wifi-net: power set %u", in[2]);
+          if (!next) { disconnect_user_locked(); clear_auth_state(); __atomic_fetch_add(&gDisconnectGen, 1ULL, __ATOMIC_ACQ_REL); }
+          nw_wifi_power(next);
+          changed = true;
+        }
+      }
+      if (changed) {
+        if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(next ? 1 : 0);
+        sheng_wifi_wake();
+      }
+      post_event(kEvPowerChanged, nullptr, 0);
+      return 0;
+    }
     case kScanReq: case kScanReqMultiple: {
       if (!__atomic_load_n(&gPower, __ATOMIC_ACQUIRE)) return ENETDOWN;
       if (__atomic_load_n(&gLinkSuppressed, __ATOMIC_ACQUIRE)) {
@@ -1045,13 +1075,14 @@ int apple80211(bool set, apple80211req &rq) {
       const bool explicitOpen = (authUpper == kAuthOpen);
       const bool explicitEnterprise = authUpper != 0 && (authUpper & kAuthEnterpriseMask) != 0 && (authUpper & ~kAuthEnterpriseMask) == 0;
       bool isEnterprise = false;
+      bool isSaeOnly = false;
       if (hasKey) {
         if (authUpper != 0 && ((authUpper & kAuthPersonalMask) == 0 || (authUpper & ~kAuthPersonalMask) != 0)) {
           log(4, "wifi-net: rejecting keyed join with incompatible auth_upper 0x%x", authUpper);
           return EINVAL;
         }
-        const bool saeOnly = (authUpper & kAuthPersonalSaeMask) != 0 && (authUpper & kAuthPersonalPskMask) == 0;
-        if (saeOnly) {
+        isSaeOnly = (authUpper & kAuthPersonalSaeMask) != 0 && (authUpper & kAuthPersonalPskMask) == 0;
+        if (isSaeOnly) {
           if (a.key_cipher == 6) {
             log(4, "wifi-net: rejecting SAE-only join with pre-derived PSK PMK (cipher 6)");
             return EINVAL;
@@ -1115,6 +1146,8 @@ int apple80211(bool set, apple80211req &rq) {
         __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
         r = isEnterprise
             ? (&nw_wifi_connect_enterprise ? nw_wifi_connect_enterprise(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr) : -95)
+            : isSaeOnly
+            ? (&nw_wifi_connect_sae ? nw_wifi_connect_sae(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, pass, keyLength) : -95)
             : nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, hasKey ? pass : nullptr, hasKey ? keyLength : 0);
         if (!r) sheng_wifi_wake();
         else { __atomic_store_n(&gAssocResult, kAssocFailed, __ATOMIC_RELEASE); clear_auth_state(); __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE); }
