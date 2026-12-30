@@ -12,7 +12,7 @@ fi
 /usr/bin/pkill -9 -x ShengTabletUI 2>/dev/null || true
 
 # Remove LaunchAgent from every logged-in / background GUI session that might hold it.
-for uid in $(/usr/bin/id -u unixnu 2>/dev/null; /usr/bin/stat -f '%u' /dev/console 2>/dev/null; /usr/bin/dscl . -list /Users UniqueID 2>/dev/null | /usr/bin/awk '$1 >= 500 {print $1}'; echo 0); do
+for uid in $( (/usr/bin/id -u unixnu 2>/dev/null; /usr/bin/stat -f '%u' /dev/console 2>/dev/null; /usr/bin/dscl . -list /Users UniqueID 2>/dev/null | /usr/bin/awk '$2 ~ /^[0-9]+$/ && $2 >= 500 {print $2}'; echo 0) | /usr/bin/sort -u ); do
     /bin/launchctl bootout "gui/${uid}/org.unixnu.sheng-tablet-ui" 2>/dev/null || true
     /bin/launchctl enable "gui/${uid}/org.unixnu.sheng-tablet-ui" 2>/dev/null || true
 done

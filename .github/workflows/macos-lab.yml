@@ -365,7 +365,10 @@ jobs:
             test -s "device/tools/tablet-ui/packaging/$f"
             cp -p "device/tools/tablet-ui/packaging/$f" artifacts/ShengTabletUI/
           done
-          chmod 755 artifacts/ShengTabletUI/install.sh artifacts/ShengTabletUI/uninstall.sh
+          chmod 755 artifacts/ShengTabletUI/install.sh artifacts/ShengTabletUI/uninstall.sh artifacts/ShengTabletUI/ShengTabletUI.app/Contents/MacOS/ShengTabletUI artifacts/ShengTabletUI/bin/sheng-hid-probe
+          tar -C artifacts -czf artifacts/ShengTabletUI.tar.gz ShengTabletUI
+          test -s artifacts/ShengTabletUI.tar.gz
+          tar -tzf artifacts/ShengTabletUI.tar.gz | grep -q '^ShengTabletUI/ShengTabletUI\.app/Contents/MacOS/ShengTabletUI$'
 
       - name: Stage device artifacts
         env:

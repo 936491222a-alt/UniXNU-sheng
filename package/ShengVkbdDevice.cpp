@@ -16,7 +16,6 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 
-extern "C" void proc_selfname(char *buf, int size);
 extern "C" unsigned kauth_getuid(void);
 
 #if defined(__APPLE__)
@@ -264,11 +263,11 @@ public:
         OSObject *sandbox = IOUserClient::copyClientEntitlement(task, "com.apple.security.app-sandbox");
         const bool isSandboxed = (sandbox == kOSBooleanTrue);
         OSSafeReleaseNULL(sandbox);
-        if (isSandboxed || task != current_task()) return false;
-        char procName[32] = {};
-        proc_selfname(procName, sizeof(procName));
-        procName[sizeof(procName) - 1] = '\0';
-        return strcmp(procName, "ShengTabletUI") == 0;
+        if (isSandboxed) return false;
+        OSObject *ent = IOUserClient::copyClientEntitlement(task, "org.unixnu.sheng.vkbd");
+        const bool entitled = (ent == kOSBooleanTrue);
+        OSSafeReleaseNULL(ent);
+        return entitled;
     }
 
     // Non-virtual: does not alter the vtable layout.

@@ -26,6 +26,7 @@ if [ -d "/Applications/$APP_NAME" ]; then
     /bin/rm -rf "/Applications/$APP_NAME"
 fi
 /usr/bin/ditto "$HERE/$APP_NAME" "/Applications/$APP_NAME"
+/bin/chmod 755 "/Applications/$APP_NAME/Contents/MacOS/ShengTabletUI"
 /bin/rm -f /usr/local/bin/sheng-hid-probe-ent
 
 echo "==> [2/5] Installing probe tool to /usr/local/bin"
@@ -50,27 +51,42 @@ echo "==> [4/5] Installing LaunchAgent ($PLIST_DST)"
 /bin/chmod 755 /Library/ShengTabletUI/uninstall.sh
 
 echo "==> [5/5] Starting LaunchAgent in console GUI and LoginWindow sessions"
-CONSOLE_USER=$(/usr/bin/stat -f %Su /dev/console 2>/dev/null || echo unixnu)
+CONSOLE_USER=$(/usr/bin/stat -f %Su /dev/console 2>/dev/null || echo "")
+CONSOLE_UID=""
 if [ "$CONSOLE_USER" != "root" ] && [ -n "$CONSOLE_USER" ]; then
     CONSOLE_UID=$(/usr/bin/id -u "$CONSOLE_USER")
     /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/defaults delete "$LABEL" ShengKeyboardBackend 2>/dev/null || true
-    /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/defaults write "$LABEL" ShengKeyboardBackend -string vkbd 2>/dev/null || true
+    /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/defaults write "$LABEL" ShengKeyboardBackend -string vkbd
 fi
+ACTIVE_GUI_UID="${CONSOLE_UID:-0}"
 /usr/bin/pkill -x ShengTabletUI 2>/dev/null || true
 # bootout marks the label disabled in disabled.<uid>.plist, so always run enable AFTER bootout/bootstrap
 # for every user domain and gui/0; otherwise future cold boots and loginwindow sessions skip auto-load.
-for u in $(/usr/bin/dscl . -list /Users UniqueID 2>/dev/null | /usr/bin/awk '$1 >= 500 {print $1}'; echo 0); do
-    uh=$(/usr/bin/dscl . -read /Users/GUID 2>/dev/null >/dev/null; for h in /Users/*; do [ "$(/usr/bin/stat -f %u "$h" 2>/dev/null)" = "$u" ] && echo "$h"; done | head -n 1)
-    [ -n "$uh" ] && /bin/rm -f "$uh/Library/LaunchAgents/$LABEL.plist" 2>/dev/null || true
+UID_LIST=$( (
+    [ -n "$CONSOLE_UID" ] && echo "$CONSOLE_UID"
+    /usr/bin/dscl . -list /Users UniqueID | /usr/bin/awk '$2 ~ /^[0-9]+$/ && $2 >= 500 {print $2}'
+    echo 0
+) | /usr/bin/sort -u )
+for u in $UID_LIST; do
+    uh=""
+    for h in /Users/*; do
+        [ -d "$h" ] || continue
+        if [ "$(/usr/bin/stat -f %u "$h" 2>/dev/null || echo "")" = "$u" ]; then
+            uh="$h"
+            break
+        fi
+    done
+    [ -n "$uh" ] && /bin/rm -f "$uh/Library/LaunchAgents/$LABEL.plist"
     /bin/launchctl bootout "gui/$u/$LABEL" 2>/dev/null || true
-    /bin/launchctl enable "gui/$u/$LABEL" 2>/dev/null || true
-    /bin/launchctl bootstrap "gui/$u" "$PLIST_DST" 2>/dev/null || true
-    /bin/launchctl enable "gui/$u/$LABEL" 2>/dev/null || true
+    if [ "$u" = "$ACTIVE_GUI_UID" ] || /bin/launchctl print "gui/$u" >/dev/null 2>&1; then
+        /bin/launchctl enable "gui/$u/$LABEL"
+        /bin/launchctl bootstrap "gui/$u" "$PLIST_DST"
+        /bin/launchctl enable "gui/$u/$LABEL"
+    else
+        /bin/launchctl enable "gui/$u/$LABEL" 2>/dev/null || echo "WARN: launchctl enable gui/$u/$LABEL skipped (session inactive)" >&2
+    fi
 done
 /bin/rm -f /tmp/sheng-tablet-ui.log /tmp/sheng-tablet-ui.err
-for u in $(/usr/bin/dscl . -list /Users UniqueID 2>/dev/null | /usr/bin/awk '$1 >= 500 {print $1}'; echo 0); do
-    /bin/launchctl enable "gui/$u/$LABEL" 2>/dev/null || true
-done
 
 cat <<EOF
 

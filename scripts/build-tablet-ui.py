@@ -28,7 +28,10 @@ if out in unsafe_paths:
 src = root / 'tools/tablet-ui'
 work = root / 'build/tablet-ui-work'
 
+MARKER = '.sheng-tablet-ui-artifact'
+MARKER_TEXT = 'sheng-tablet-ui-bundle\n'
 expected_outputs = {
+    MARKER,
     'ShengTabletUI.app',
     'bin',
     'install.sh',
@@ -40,16 +43,23 @@ expected_outputs = {
 if out.exists():
     if not out.is_dir():
         raise SystemExit(f'Output path exists and is not a directory: {out}')
-    unexpected = sorted(p.name for p in out.iterdir() if p.name not in expected_outputs)
-    if unexpected:
-        raise SystemExit(f'Refusing to overwrite non-empty directory with unexpected entries {unexpected}: {out}')
-    for item in list(out.iterdir()):
-        if item.is_dir() and not item.is_symlink():
-            shutil.rmtree(item)
-        else:
-            item.unlink()
+    entries = list(out.iterdir())
+    if entries:
+        marker_file = out / MARKER
+        if not marker_file.is_file() or marker_file.read_text(encoding='utf-8') != MARKER_TEXT:
+            raise SystemExit(f'Refusing to overwrite non-empty directory missing valid {MARKER} marker: {out}')
+        unexpected = sorted(p.name for p in entries if p.name not in expected_outputs)
+        if unexpected:
+            raise SystemExit(f'Refusing to overwrite non-empty directory with unexpected entries {unexpected}: {out}')
+        for item in entries:
+            if item.is_dir() and not item.is_symlink():
+                shutil.rmtree(item)
+            else:
+                item.unlink()
 else:
     out.mkdir(parents=True)
+
+(out / MARKER).write_text(MARKER_TEXT, encoding='utf-8')
 
 if work.exists():
     shutil.rmtree(work)
@@ -166,11 +176,14 @@ def sign(target, ident, ent=None):
     run('codesign', '--verify', '--strict', target)
 
 
-sign(app, 'org.unixnu.sheng.tabletui.app')
+ent_plist = pkg / 'ShengTabletUI.entitlements'
+if not ent_plist.is_file():
+    raise SystemExit(f'missing entitlements plist: {ent_plist}')
+sign(app, 'org.unixnu.sheng.tabletui.app', ent=ent_plist)
 sign(bin_dir / 'sheng-hid-probe', 'org.unixnu.sheng.tabletui.hidprobe')
 
 # 6. SHA256SUMS over everything in the bundle.
-files = sorted(p for p in out.rglob('*') if p.is_file() and p.name != 'SHA256SUMS')
+files = sorted(p for p in out.rglob('*') if p.is_file() and p.name not in ('SHA256SUMS', MARKER))
 (out / 'SHA256SUMS').write_text(
     ''.join(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + str(p.relative_to(out)) + '\n' for p in files)
 )
