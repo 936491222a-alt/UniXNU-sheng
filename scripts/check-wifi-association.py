@@ -69,7 +69,8 @@ static bool mock_bss_is_8021x;
 static int nw_wifi_bss_get_mock(int i, nw_bss_info *out) {
     if (!mock_bss_is_8021x || i != 0 || !out) return -1;
     memset(out, 0, sizeof *out);
-    out->ssid_len = 4; memcpy(out->ssid, "test", 4);
+    out->ssid_len = 8; memcpy(out->ssid, "test-net", 8);
+    memcpy(out->bssid, "\x02\x11\x22\x33\x44\x55", 6);
     // Minimal RSN IE advertising 802.1X AKM suite (00:0f:ac:01).
     static const uint8_t rsn[] = {
         0x30, 18, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
@@ -426,6 +427,11 @@ int main() {
         memcpy(reinterpret_cast<uint8_t *>(orq.req_data) + 12, &auth_none, 4);
         assert(associate(orq) == 0 && calls == 1 && ent_calls == 0 && !gExternalEap);
         mock_bss_count = 0; mock_bss_is_8021x = false;
+        // RSN scan-cache positive classification when auth_upper == 0 routes to enterprise.
+        calls = 0; ent_calls = 0; mock_bss_count = 1; mock_bss_is_8021x = true;
+        apple80211req rsn_rq = fixture(656, 0, 0);
+        assert(associate(rsn_rq) == 0 && calls == 0 && ent_calls == 1 && gExternalEap && gKeyed);
+        mock_bss_count = 0; mock_bss_is_8021x = false;
         // WPA2-Enterprise with auth_upper=0x04 routes to nw_wifi_connect_enterprise and reflects 0x04 in kAuthType.
         calls = 0; ent_calls = 0;
         apple80211req erq = fixture(656, 0, 0);
@@ -447,11 +453,27 @@ int main() {
         apple80211req krq = {sizeof kbuf, reinterpret_cast<user_addr_t>(kbuf)};
         pmk_error = 0;
         assert(cipher_key_set(krq) == 0 && pmk_calls == 1 && last_pmk[0] == 0xa0u && last_pmk[31] == 0xbfu);
-        pmk_error = -EINVAL;
-        assert(cipher_key_set(krq) == EINVAL && pmk_calls == 2);
-        pmk_error = 0;
-        kcipher = 4u; memcpy(kbuf + 8, &kcipher, 4);
+        kcipher = 9u; memcpy(kbuf + 8, &kcipher, 4);
         assert(cipher_key_set(krq) == 0 && pmk_calls == 2);
+        // Short or out-of-bounds PMK length rejected with EINVAL.
+        klen = 16u; memcpy(kbuf + 4, &klen, 4);
+        assert(cipher_key_set(krq) == EINVAL && pmk_calls == 2);
+        klen = 60u; memcpy(kbuf + 4, &klen, 4);
+        assert(cipher_key_set(krq) == EINVAL && pmk_calls == 2);
+        klen = 32u; memcpy(kbuf + 4, &klen, 4);
+        pmk_error = -EINVAL;
+        assert(cipher_key_set(krq) == EINVAL && pmk_calls == 3);
+        pmk_error = 0;
+        // PMK rejected with ENOTCONN when no external EAP session is active.
+        gExternalEap = false;
+        assert(cipher_key_set(krq) == ENOTCONN && pmk_calls == 3);
+        gExternalEap = true;
+        kcipher = 4u; memcpy(kbuf + 8, &kcipher, 4);
+        assert(cipher_key_set(krq) == 0 && pmk_calls == 3);
+        // Sync enterprise connect failure must clear gExternalEap, gAuthUpper, and gKeyed.
+        connect_error = -EIO;
+        assert(associate(erq) == EINVAL && !gExternalEap && gAuthUpper == 0 && !gKeyed);
+        connect_error = 0;
         // Async connect failure must clear gExternalEap and gAuthUpper so kAuthType does not stay stale.
         gExternalEap = true; gAuthUpper = 0x04u; gKeyed = true; gJoinPending = true; physical.state = NW_STA_IDLE;
         on_connect_done(NW_RES_TIMEOUT);

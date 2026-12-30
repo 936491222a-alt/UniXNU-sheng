@@ -255,7 +255,7 @@ void disconnect_user() {
   // leave it within seconds (run108: joined three times, "link lost: reason 3" four times, no address).
   if (gKeepJoin) { log(6, "wifi-net: a disconnect request is not carried out (wifi-aj=2)"); return; }
   const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
-  gUserJoin = true; gLinkSuppressed = true; gAssocResult = kAssocFailed; gExternalEap = false; gAuthUpper = 0;
+  gUserJoin = true; gLinkSuppressed = true; gAssocResult = kAssocFailed; gExternalEap = false; gAuthUpper = 0; gKeyed = false;
   nw_wifi_disconnect();
   sheng_wifi_wake();
   // A requested disconnect suppresses the station's link_lost callback. Notify
@@ -335,7 +335,7 @@ void on_connect_done(int result) {
 }
 void on_link_lost(int reason) {
   log(6, "wifi-net: link lost: reason %d", reason);
-  gAssocResult = kAssocFailed; gExternalEap = false; gAuthUpper = 0;
+  gAssocResult = kAssocFailed; gExternalEap = false; gAuthUpper = 0; gKeyed = false;
   post_link_down(true, reason);
 }
 void on_link_update(const nw_wifi_status *status) {
@@ -727,7 +727,8 @@ bool bss_is_8021x(const uint8_t *ssid, size_t ssid_len, const uint8_t *bssid) {
     if (nw_wifi_bss_get(i, &b)) continue;
     if (b.ssid_len != ssid_len || memcmp(b.ssid, ssid, ssid_len) != 0) continue;
     if (bssid && memcmp(b.bssid, bssid, 6) != 0) continue;
-    for (unsigned o = 0; o + 2 <= b.ie_len && o + 2 + b.ie[o + 1] <= b.ie_len; o += 2 + b.ie[o + 1]) {
+    const unsigned ie_len = b.ie_len <= sizeof b.ie ? b.ie_len : static_cast<unsigned>(sizeof b.ie);
+    for (unsigned o = 0; o + 2 <= ie_len && o + 2 + b.ie[o + 1] <= ie_len; o += 2 + b.ie[o + 1]) {
       if (b.ie[o] != 0x30 || b.ie[o + 1] < 10) continue;
       const uint8_t *rsn = b.ie + o + 2;
       const unsigned rlen = b.ie[o + 1];
@@ -884,7 +885,6 @@ int apple80211(bool set, apple80211req &rq) {
       if (hasKey && a.key_cipher == 6 && a.key_length == 32) { static const char hex[] = "0123456789abcdef"; for (int i = 0; i < 32; i++) { pass[2 * i] = hex[a.key[i] >> 4]; pass[2 * i + 1] = hex[a.key[i] & 15]; } keyLength = 64; }
       gAssocResult = kAssocPending; gAssocModern = rq.req_len == sizeof(assoc_request27);
       gUserJoin = true; gLinkSuppressed = false;
-      __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
       log(6, "wifi-net: join: layout %u, ssid length %u, bssid given %d, key length %u cipher %u auth_upper 0x%x",
           rq.req_len, a.ssid_length, hasBssid, a.key_length, a.key_cipher, authUpper);
       // WPA2/WPA3-Enterprise (802.1X): macOS eapolclient drives EAP over en0 and passes the resulting 32-byte PMK via kCipherKey.
@@ -896,11 +896,12 @@ int apple80211(bool set, apple80211req &rq) {
       gExternalEap = isEnterprise;
       gAuthUpper = authUpper ? authUpper : (isEnterprise ? 0x04u : (hasKey ? 0x10u : 0u));
       gKeyed = hasKey || isEnterprise;
+      __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
       int r = isEnterprise
           ? (&nw_wifi_connect_enterprise ? nw_wifi_connect_enterprise(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr) : -EOPNOTSUPP)
           : nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, hasKey ? pass : nullptr, hasKey ? keyLength : 0);
       if (!r) sheng_wifi_wake();
-      else { gAssocResult = kAssocFailed; gExternalEap = false; gAuthUpper = 0; __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE); }
+      else { gAssocResult = kAssocFailed; gExternalEap = false; gAuthUpper = 0; gKeyed = false; __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE); }
       zero_secret(pass, sizeof pass); zero_secret(&a, sizeof a);
       return r ? EINVAL : 0; }
     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
@@ -930,8 +931,14 @@ int apple80211(bool set, apple80211req &rq) {
         uint32_t klen = 0, kcipher = 0;
         memcpy(&klen, kbuf + 4, 4); memcpy(&kcipher, kbuf + 8, 4);
         int rc = 0;
-        if ((kcipher == 7 || kcipher == 9) && klen >= 32 && 16 + 32 <= rq.req_len) {
-          if (!&nw_wifi_set_pmk) {
+        if (kcipher == 7 || kcipher == 9) {
+          if (klen < 32 || klen > rq.req_len - 16) {
+            log(6, "wifi-net: kCipherKey PMK invalid len %u (req_len %u)", klen, rq.req_len);
+            rc = EINVAL;
+          } else if (!gExternalEap) {
+            log(6, "wifi-net: kCipherKey PMK rejected without active external EAP session");
+            rc = ENOTCONN;
+          } else if (!&nw_wifi_set_pmk) {
             log(6, "wifi-net: kCipherKey PMK cipher %u len %u -> ENOTSUP", kcipher, klen);
             rc = EOPNOTSUPP;
           } else {
