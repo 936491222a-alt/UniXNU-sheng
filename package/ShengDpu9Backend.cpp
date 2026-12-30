@@ -2733,9 +2733,11 @@ static bool dpu9SetRefreshRate(void *ctx, uint32_t hz) {
                             rbFin = dpu9FinishRefreshLocked(*st, rbLatch);
                         }
                         rolledBack = (rbSw == 0u && rbFin == 0u);
-                        if (rolledBack && frcGroupChanged && postCalled && postRc == 0 &&
-                            &sheng_display_standby_panel_frc_post) {
-                            if (sheng_display_standby_panel_frc_post(oldHz) != 0) {
+                        const bool panelFrcTouched =
+                            (postCalled && postRc == 0) || (latch.preCalled && latch.preRc == 0);
+                        if (rolledBack && frcGroupChanged && panelFrcTouched) {
+                            if (!&sheng_display_standby_panel_frc_post ||
+                                sheng_display_standby_panel_frc_post(oldHz) != 0) {
                                 rolledBack = false;
                             }
                         }

@@ -951,6 +951,31 @@ int main() {
     mock.autoRefresh = true;
     assert(ops->setRefreshRate(ops->context, 60u) && ops->getRefreshRate(ops->context) == 60u);
     assert(hostPostCalls == 1u && hostTouchCalls == 1u && !gDpu9.refreshFault);
+    // Verify frc_pre(60, 144) == 0 + frc_post(144) != 0 restores frc_post(60) when available,
+    // and marks refreshFault if frc_post(60) also fails so a later setRefreshRate(60) recovers.
+    static unsigned hostPost144Calls = 0u, hostPost60Calls = 0u;
+    static int hostPost60Rc = 0;
+    hostPreCalls = hostPost144Calls = hostPost60Calls = hostTouchCalls = 0u;
+    hostPost60Rc = 0;
+    gHostFrcPostHook = [](uint32_t hz) -> int {
+        if (hz == 144u) { ++hostPost144Calls; return -3; }
+        assert(hz == 60u);
+        ++hostPost60Calls;
+        return hostPost60Rc;
+    };
+    assert(!ops->setRefreshRate(ops->context, 144u));
+    assert(hostPreCalls == 1u && hostPost144Calls == 1u && hostPost60Calls == 1u && hostTouchCalls == 0u);
+    assert(!gDpu9.refreshFault && ops->getRefreshRate(ops->context) == 60u);
+    assert(native_dpu9_refresh_diag[3] == 10u);
+    hostPreCalls = hostPost144Calls = hostPost60Calls = hostTouchCalls = 0u;
+    hostPost60Rc = -3;
+    assert(!ops->setRefreshRate(ops->context, 144u));
+    assert(hostPreCalls == 1u && hostPost144Calls == 1u && hostPost60Calls == 1u && hostTouchCalls == 0u);
+    assert(gDpu9.refreshFault && ops->getRefreshRate(ops->context) == 60u);
+    assert(native_dpu9_refresh_diag[3] == 11u);
+    hostPost60Rc = 0;
+    assert(ops->setRefreshRate(ops->context, 60u) && ops->getRefreshRate(ops->context) == 60u);
+    assert(hostPost60Calls == 2u && hostTouchCalls == 1u && !gDpu9.refreshFault);
     gHostFrcPreHook = nullptr;
     gHostFrcPostHook = nullptr;
     gHostTouchRefreshHook = nullptr;
