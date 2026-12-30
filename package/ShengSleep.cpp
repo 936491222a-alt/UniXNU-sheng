@@ -223,7 +223,6 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const uint32_t sleepGen = nextSleepGen();
         gSource = ShengWakeNone;
         gLidClosedAtSleep = lidClosed();
-        const uint32_t prevUsbQuiescing = __atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE);
         __atomic_store_n(&sheng_sleep_quiesce_mask, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&sheng_system_sleep_gen, sleepGen, __ATOMIC_RELEASE);
         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
@@ -255,17 +254,20 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_display_standby_sleep_quiesce) qmask |= SHENG_SLEEP_Q_DISPLAY;
         // Release idle USB xo.lvl/SN2 APSS votes LAST, after all other APSS consumers have quiesced.
         // Publish sheng_usb_sleep_quiescing BEFORE calling qcom_dwc3_sleep_quiesce() so concurrent
-        // TCS 2 consumers (VideoProbe) re-checking under AppsSmmuLock cannot race. If USB was
-        // already quiesced from an un-woken prior sleep (prevUsbQuiescing != 0), keep the guard active.
+        // TCS 2 consumers (VideoProbe) re-checking under AppsSmmuLock cannot race.
+        // QcomDwc3 return contract:
+        //   >0 (1=quiesced, 2=already quiesced): keep TCS 2 guard active and mark SHENG_SLEEP_Q_USB.
+        //   -2 (rollback failed / power state uncertain, quiesced=1): keep TCS 2 guard active!
+        //    0 (busy/awake) or -1 (pre-trigger fail / rollback succeeded, quiesced=0): clear guard.
         if (qcom_dwc3_sleep_quiesce) {
             __atomic_store_n(&sheng_usb_sleep_quiescing, 1u, __ATOMIC_RELEASE);
             const int usbRc = qcom_dwc3_sleep_quiesce();
             if (usbRc > 0) {
                 qmask |= SHENG_SLEEP_Q_USB;
-            } else if (usbRc == 0 && prevUsbQuiescing != 0u) {
-                qmask |= SHENG_SLEEP_Q_USB;
+            } else if (usbRc == -2) {
+                IOLog("sheng sleep: usb quiesce failed (%d), keeping TCS 2 guard\n", usbRc);
             } else {
-                if (prevUsbQuiescing == 0u) __atomic_store_n(&sheng_usb_sleep_quiescing, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&sheng_usb_sleep_quiescing, 0u, __ATOMIC_RELEASE);
                 if (usbRc < 0) IOLog("sheng sleep: usb quiesce failed (%d)\n", usbRc);
             }
         }

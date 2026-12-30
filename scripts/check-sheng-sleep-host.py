@@ -380,9 +380,9 @@ int main() {
     CHECK(__atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 0u);
 
     // 7. USB wake failure (usbWakeRc < 0) keeps sheng_usb_sleep_quiescing==1 protecting TCS 2,
-    //    and a subsequent back-to-back WillSleep (dark-wake re-sleep with usbQuiesceRc==0)
-    //    clears sheng_sleep_quiesce_mask at entry while preserving sheng_usb_sleep_quiescing==1
-    //    until a real qcom_dwc3_sleep_wake() >= 0 succeeds!
+    //    and a subsequent back-to-back WillSleep (dark-wake re-sleep with usbQuiesceRc==2
+    //    "already quiesced") clears sheng_sleep_quiesce_mask at entry while preserving
+    //    sheng_usb_sleep_quiescing==1 until a real qcom_dwc3_sleep_wake() >= 0 succeeds!
     gUsbQuiesceRc = 1; gUsbWakeRc = -1;
     sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
     CHECK((__atomic_load_n(&sheng_sleep_quiesce_mask, __ATOMIC_ACQUIRE) & SHENG_SLEEP_Q_USB) != 0u);
@@ -390,9 +390,9 @@ int main() {
     sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
     CHECK(__atomic_load_n(&sheng_sleep_quiesce_mask, __ATOMIC_ACQUIRE) == 0u);
     CHECK(__atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 1u); // still guarded because wake failed!
-    // Re-sleep while USB still quiesced (usbRc==0 "already quiesced"): mask clears at entry, TCS 2 guard stays 1!
+    // Re-sleep while USB still quiesced (usbRc==2 "already quiesced"): mask clears at entry, TCS 2 guard stays 1!
     gMaskAtVideoQuiesce = 0xffffffffu; gUsbQuiescingAtVideoQuiesce = 0u;
-    gUsbQuiesceRc = 0;
+    gUsbQuiesceRc = 2;
     sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
     CHECK(gMaskAtVideoQuiesce == 0u && gUsbQuiescingAtVideoQuiesce == 1u);
     CHECK(__atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 1u);
@@ -409,6 +409,30 @@ int main() {
     CHECK(gMaskAtVideoQuiesce == 0u && gUsbQuiescingAtVideoQuiesce == 0u);
     CHECK(__atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 0u);
     CHECK((__atomic_load_n(&sheng_sleep_quiesce_mask, __ATOMIC_ACQUIRE) & SHENG_SLEEP_Q_USB) == 0u);
+    sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
+
+    // 8. Cross-repo rollback-failure semantics (P1-01):
+    //    - usbQuiesceRc == -2 (QCOM_DWC3_SLEEP_ERR_QUIESCED: rollback failed / power state uncertain):
+    //      SHENG_SLEEP_Q_USB stays clear, MUST keep sheng_usb_sleep_quiescing == 1 so VideoProbe
+    //      cannot touch shared TCS 2 until qcom_dwc3_sleep_wake() >= 0 restores USB rails!
+    //    - usbQuiesceRc == 0 after prior failed wake (QcomDwc3 restored rails via role/DP):
+    //      clears stale sheng_usb_sleep_quiescing == 0 when QcomDwc3 confirms awake/busy.
+    gUsbQuiesceRc = -2; gUsbWakeRc = -1;
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+    CHECK((__atomic_load_n(&sheng_sleep_quiesce_mask, __ATOMIC_ACQUIRE) & SHENG_SLEEP_Q_USB) == 0u);
+    CHECK(__atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 1u);
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillNotSleep, nullptr, nullptr, 0);
+    CHECK(__atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 1u);
+    gUsbWakeRc = 1;
+    sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
+    CHECK(__atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 0u);
+    gUsbQuiesceRc = 1; gUsbWakeRc = -1;
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+    sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
+    CHECK(__atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 1u);
+    gUsbQuiesceRc = 0; gUsbWakeRc = 1;
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+    CHECK(__atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 0u);
     sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
     gUsbQuiesceRc = 1; gUsbWakeRc = 1;
 

@@ -34,6 +34,7 @@ int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 extern volatile int native_gpu_addon_stage;
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t sheng_usb_sleep_quiescing __attribute__((weak_import));
+extern volatile uint32_t qcom_dwc3_sleep_stats[7] __attribute__((weak_import));
 /* [0] stage (negative: the step that failed), [1] its error, [2] bank | asid << 8 | output bits << 24, [3] interrupts, [4] thread
  * passes, [5] core state, [6] last system error, [7] recoveries, [8] suspends, [9] resumes, [10] firmware load result, [11] videocc
  * failed step | value << 8, [12] SCM x0 of the last failed call, [13] its x1, [14] RPMh resources found (bit 0 mmcx, 1 mxc, 2 MM1),
@@ -279,6 +280,23 @@ RpmhSendRc sendOneRpmhLocked(uint32_t address, uint32_t value)
     return done ? kRpmhOk : kRpmhTimeout;
 }
 
+bool usbSleepQuiescingLocked()
+{
+    if (&sheng_usb_sleep_quiescing == nullptr ||
+        __atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 0u) {
+        return false;
+    }
+    // If system is awake and QcomDwc3 already restored rails (e.g. via role switch/DP after
+    // a failed HasPoweredOn wake), qcom_dwc3_sleep_stats[1]==0 confirms shared TCS 2 is safe.
+    if ((&sheng_system_sleeping == nullptr ||
+         __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) == 0u) &&
+        &qcom_dwc3_sleep_stats != nullptr &&
+        __atomic_load_n(&qcom_dwc3_sleep_stats[1], __ATOMIC_ACQUIRE) == 0u) {
+        return false;
+    }
+    return true;
+}
+
 bool setMm1Vote(bool enable)
 {
     if (!v.rsc.va || !v.mm1Addr) return false;
@@ -288,8 +306,7 @@ bool setMm1Vote(bool enable)
     if (!guard.ready()) return false;
     // Re-check USB sleep quiesce state strictly inside AppsSmmuLock on BOTH enable and disable
     // paths so VideoProbe never touches shared APSS TCS 2 while USB rails are sleep-quiesced.
-    if (&sheng_usb_sleep_quiescing != nullptr &&
-        __atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) != 0u) {
+    if (usbSleepQuiescingLocked()) {
         return false;
     }
     const uint32_t val = sheng_video_mm1_bcm_cmd(enable ? 1 : 0);
@@ -344,8 +361,7 @@ bool vote()
         ok = native_video_stats[14] == 7;
         AppsSmmuLock guard;
         if (!guard.ready()) ok = false;
-        if (ok && &sheng_usb_sleep_quiescing != nullptr &&
-            __atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) != 0u) {
+        if (ok && usbSleepQuiescingLocked()) {
             ok = false;
         }
         if (ok) {

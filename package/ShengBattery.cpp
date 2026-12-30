@@ -256,6 +256,12 @@ class ShengBattery : public IOPMPowerSource {
             if (qcom_dwc3_vbus) qcom_dwc3_vbus(usbVal);
             if (sheng_touch_charger_changed) sheng_touch_charger_changed(usbVal);
             lastExternal = 1;
+            int debounced = 1;
+            (void)sheng_battmgr_ac_debounce(&acDebounce, 1, 1, 0, chargeNowMs(), &debounced);
+            if (acDebounceArmed && acDebounceTimer) {
+                acDebounceArmed = false;
+                acDebounceTimer->cancelTimeout();
+            }
             setExternalConnected(true);
             setExternalChargeCapable(!snap.charge_inhibited);
             const bool isCharging = snap.status_known ? (snap.charging != 0) : (snap.percent < 100);
