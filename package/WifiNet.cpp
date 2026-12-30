@@ -688,6 +688,10 @@ int copy_in(const apple80211req &rq, void *dst, size_t size) {
   if (rq.req_kernel) { memcpy(dst, reinterpret_cast<const void *>(rq.req_data), n); return 0; }
   return copyin(rq.req_data, dst, n);
 }
+void zero_secret(void *buf, size_t len) {
+  volatile uint8_t *p = static_cast<volatile uint8_t *>(buf);
+  for (size_t i = 0; i < len; ++i) p[i] = 0;
+}
 int copy_association(const apple80211req &rq, assoc_parameters &out, uint32_t *authUpperOut = nullptr) {
   // Select only an observed wire layout, never infer it from credential contents.
   if (rq.req_len != sizeof(assoc_request) && rq.req_len != sizeof(assoc_request27)) {
@@ -713,12 +717,8 @@ int copy_association(const apple80211req &rq, assoc_parameters &out, uint32_t *a
       }
     }
   }
-  memset(&wire, 0, sizeof wire);
+  zero_secret(&wire, sizeof wire);
   return error;
-}
-void zero_secret(void *buf, size_t len) {
-  volatile uint8_t *p = static_cast<volatile uint8_t *>(buf);
-  for (size_t i = 0; i < len; ++i) p[i] = 0;
 }
 bool bss_is_8021x(const uint8_t *ssid, size_t ssid_len, const uint8_t *bssid) {
   nw_bss_info b;
@@ -888,7 +888,8 @@ int apple80211(bool set, apple80211req &rq) {
           rq.req_len, a.ssid_length, hasBssid, a.key_length, a.key_cipher, authUpper);
       // WPA2/WPA3-Enterprise (802.1X): macOS eapolclient drives EAP over en0 and passes the resulting 32-byte PMK via kCipherKey.
       // Note: 0x01 is APPLE80211_AUTHTYPE_NONE (open network) and must never be classified as 802.1X.
-      const bool isEnterprise = !hasKey &&
+      const bool explicitOpen = (authUpper == 0x01u);
+      const bool isEnterprise = !hasKey && !explicitOpen &&
           ((authUpper & (0x02u | 0x04u | 0x08u | 0x40u | 0x80u | 0x800u | 0x4000u | 0x8000u)) != 0 ||
            bss_is_8021x(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr));
       gExternalEap = isEnterprise;
@@ -898,7 +899,7 @@ int apple80211(bool set, apple80211req &rq) {
           ? (&nw_wifi_connect_enterprise ? nw_wifi_connect_enterprise(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr) : -EOPNOTSUPP)
           : nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, hasKey ? pass : nullptr, hasKey ? keyLength : 0);
       if (!r) sheng_wifi_wake();
-      else { gAssocResult = kAssocFailed; gExternalEap = false; __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE); }
+      else { gAssocResult = kAssocFailed; gExternalEap = false; gAuthUpper = 0; __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE); }
       zero_secret(pass, sizeof pass); zero_secret(&a, sizeof a);
       return r ? EINVAL : 0; }
     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
@@ -924,17 +925,25 @@ int apple80211(bool set, apple80211req &rq) {
     case kCipherKey: {
       if (rq.req_len >= 48 && rq.req_len <= 256 && rq.req_data) {
         uint8_t kbuf[256]; memset(kbuf, 0, sizeof kbuf);
-        if (copy_in(rq, kbuf, rq.req_len)) return EFAULT;
+        if (copy_in(rq, kbuf, rq.req_len)) { zero_secret(kbuf, sizeof kbuf); return EFAULT; }
         uint32_t klen = 0, kcipher = 0;
         memcpy(&klen, kbuf + 4, 4); memcpy(&kcipher, kbuf + 8, 4);
-        if ((kcipher == 7 || kcipher == 9) && klen >= 32 && 16 + 32 <= rq.req_len && &nw_wifi_set_pmk) {
-          int r = nw_wifi_set_pmk(kbuf + 16, 32);
-          if (!r) sheng_wifi_wake();
-          log(6, "wifi-net: kCipherKey PMK cipher %u len %u -> %d", kcipher, klen, r);
+        int rc = 0;
+        if ((kcipher == 7 || kcipher == 9) && klen >= 32 && 16 + 32 <= rq.req_len) {
+          if (!&nw_wifi_set_pmk) {
+            log(6, "wifi-net: kCipherKey PMK cipher %u len %u -> ENOTSUP", kcipher, klen);
+            rc = EOPNOTSUPP;
+          } else {
+            int r = nw_wifi_set_pmk(kbuf + 16, 32);
+            if (!r) sheng_wifi_wake();
+            else rc = (r < 0 && -r <= 127) ? -r : EIO;
+            log(6, "wifi-net: kCipherKey PMK cipher %u len %u -> %d", kcipher, klen, r);
+          }
         } else {
           log(6, "wifi-net: kCipherKey ignored cipher %u len %u", kcipher, klen);
         }
         zero_secret(kbuf, sizeof kbuf);
+        if (rc) return rc;
       }
       return 0; }
     case kLocale: case kCountryCode: case kAuthType: return 0;

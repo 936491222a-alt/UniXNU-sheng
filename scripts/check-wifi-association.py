@@ -63,9 +63,22 @@ struct apple80211req { uint32_t req_len; user_addr_t req_data; uint32_t req_kern
 static bool copy_fault, gUserJoin, gKeyed, gKeepJoin, had_bssid, had_key;
 static uint32_t gAuthUpper;
 static bool gExternalEap;
-static int ent_calls, pmk_calls;
+static int ent_calls, pmk_calls, pmk_error;
 static uint8_t last_pmk[32];
-static int nw_wifi_bss_get_mock(int, nw_bss_info *) { return -1; }
+static bool mock_bss_is_8021x;
+static int nw_wifi_bss_get_mock(int i, nw_bss_info *out) {
+    if (!mock_bss_is_8021x || i != 0 || !out) return -1;
+    memset(out, 0, sizeof *out);
+    out->ssid_len = 4; memcpy(out->ssid, "test", 4);
+    // Minimal RSN IE advertising 802.1X AKM suite (00:0f:ac:01).
+    static const uint8_t rsn[] = {
+        0x30, 18, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+        0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+        0x01, 0x00, 0x00, 0x0f, 0xac, 0x01
+    };
+    out->ie_len = sizeof rsn; memcpy(out->ie, rsn, sizeof rsn);
+    return 0;
+}
 #define nw_wifi_bss_get nw_wifi_bss_get_mock
 static sheng_wifi_air gAir;
 static uint64_t gLinkUpMs;
@@ -79,6 +92,7 @@ static int gAssocResult, calls, connect_error;
 extern "C" int nw_wifi_connect_enterprise(const uint8_t *, size_t, const uint8_t *) { ent_calls++; return connect_error; }
 extern "C" int nw_wifi_set_pmk(const uint8_t *pmk, size_t len) {
     pmk_calls++;
+    if (pmk_error) return pmk_error;
     if (pmk && len >= 32) memcpy(last_pmk, pmk, 32);
     return 0;
 }
@@ -404,11 +418,14 @@ int main() {
     {
         gPower = true; gLinkSuppressed = false; physical.state = NW_STA_IDLE;
         calls = 0; ent_calls = 0; pmk_calls = 0; gAuthUpper = 0; gExternalEap = false;
-        // Open network with auth_upper=0x01 (APPLE80211_AUTHTYPE_NONE) must NOT be treated as 802.1X.
+        // Open network with auth_upper=0x01 (APPLE80211_AUTHTYPE_NONE) must NOT be treated as 802.1X,
+        // even if scan cache contains a same-SSID 802.1X BSS.
+        mock_bss_count = 1; mock_bss_is_8021x = true;
         apple80211req orq = fixture(656, 0, 0);
         uint32_t auth_none = 0x01u;
         memcpy(reinterpret_cast<uint8_t *>(orq.req_data) + 12, &auth_none, 4);
         assert(associate(orq) == 0 && calls == 1 && ent_calls == 0 && !gExternalEap);
+        mock_bss_count = 0; mock_bss_is_8021x = false;
         // WPA2-Enterprise with auth_upper=0x04 routes to nw_wifi_connect_enterprise and reflects 0x04 in kAuthType.
         calls = 0; ent_calls = 0;
         apple80211req erq = fixture(656, 0, 0);
@@ -422,15 +439,19 @@ int main() {
         physical.state = NW_STA_KEYS; gJoinPending = true;
         on_connect_done(NW_RES_OK);
         assert(gAssocResult == kAssocOk);
-        // kCipherKey PMK handoff (cipher 7 / 9) forwards 32-byte PMK to nw_wifi_set_pmk; other ciphers ignored.
+        // kCipherKey PMK handoff (cipher 7 / 9) forwards 32-byte PMK to nw_wifi_set_pmk; driver errors propagate.
         uint8_t kbuf[64]{};
         uint32_t klen = 32u, kcipher = 7u;
         memcpy(kbuf + 4, &klen, 4); memcpy(kbuf + 8, &kcipher, 4);
         for (uint8_t i = 0; i < 32; ++i) kbuf[16 + i] = static_cast<uint8_t>(0xa0u + i);
         apple80211req krq = {sizeof kbuf, reinterpret_cast<user_addr_t>(kbuf)};
+        pmk_error = 0;
         assert(cipher_key_set(krq) == 0 && pmk_calls == 1 && last_pmk[0] == 0xa0u && last_pmk[31] == 0xbfu);
+        pmk_error = -EINVAL;
+        assert(cipher_key_set(krq) == EINVAL && pmk_calls == 2);
+        pmk_error = 0;
         kcipher = 4u; memcpy(kbuf + 8, &kcipher, 4);
-        assert(cipher_key_set(krq) == 0 && pmk_calls == 1);
+        assert(cipher_key_set(krq) == 0 && pmk_calls == 2);
         gExternalEap = false; gAuthUpper = 0; physical.state = NW_STA_IDLE;
     }
     puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save, 802.1X enterprise and Apple80211 status IOCTLs");
