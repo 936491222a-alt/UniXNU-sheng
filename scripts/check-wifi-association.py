@@ -70,12 +70,37 @@ static bool copy_fault, gUserJoin, gKeepJoin, had_bssid, had_key;
 struct AuthState { uint32_t authUpper; bool externalEap; bool keyed; };
 static uint64_t gAuthState;
 static uint64_t gDisconnectGen;
-static int ent_calls, sae_calls, pmk_calls, pmk_error;
+static int ent_calls, sae_calls, pmk_calls, pmk_clear_calls, pmk_error;
 static uint8_t last_pmk[32];
-enum class MockBssMode { None, Open, Enterprise8021x, ProtectedPsk, ProtectedSae, MalformedRsn, TruncatedIe, StaleEnterprise8021x };
+enum class MockBssMode { None, Open, Enterprise8021x, ProtectedPsk, ProtectedSae, MixedEnterpriseAndSae, MalformedRsn, TruncatedIe, StaleEnterprise8021x };
 static MockBssMode mock_bss_mode = MockBssMode::None;
 static int nw_wifi_bss_get_mock(int i, nw_bss_info *out) {
-    if (mock_bss_mode == MockBssMode::None || i != 0 || !out) return -1;
+    if (mock_bss_mode == MockBssMode::None || !out) return -1;
+    if (mock_bss_mode == MockBssMode::MixedEnterpriseAndSae) {
+        if (i < 0 || i > 1) return -1;
+        memset(out, 0, sizeof *out);
+        out->ssid_len = 8; memcpy(out->ssid, "test-net", 8);
+        out->caps = 0x0010;
+        if (i == 0) {
+            memcpy(out->bssid, "\x02\x11\x22\x33\x44\x55", 6);
+            static const uint8_t rsn_ent[] = {
+                0x30, 18, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+                0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+                0x01, 0x00, 0x00, 0x0f, 0xac, 0x01
+            };
+            out->ie_len = sizeof rsn_ent; memcpy(out->ie, rsn_ent, sizeof rsn_ent);
+        } else {
+            memcpy(out->bssid, "\x02\x11\x22\x33\x44\x66", 6);
+            static const uint8_t rsn_sae[] = {
+                0x30, 18, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+                0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+                0x01, 0x00, 0x00, 0x0f, 0xac, 0x08
+            };
+            out->ie_len = sizeof rsn_sae; memcpy(out->ie, rsn_sae, sizeof rsn_sae);
+        }
+        return 0;
+    }
+    if (i != 0) return -1;
     memset(out, 0, sizeof *out);
     out->ssid_len = 8; memcpy(out->ssid, "test-net", 8);
     memcpy(out->bssid, "\x02\x11\x22\x33\x44\x55", 6);
@@ -136,6 +161,12 @@ static uint32_t gVirtualIfState[5];
 static int gAssocResult, calls, connect_error;
 extern "C" int nw_wifi_connect_enterprise(const uint8_t *, size_t, const uint8_t *) { ent_calls++; return connect_error; }
 extern "C" int nw_wifi_set_pmk(const uint8_t *pmk, size_t len) {
+    if (len == 0) {
+        pmk_clear_calls++;
+        if (pmk_error) return pmk_error;
+        memset(last_pmk, 0, sizeof last_pmk);
+        return 0;
+    }
     pmk_calls++;
     if (pmk_error) return pmk_error;
     if (pmk && len >= 32) memcpy(last_pmk, pmk, 32);
@@ -536,6 +567,10 @@ int main() {
             // SAE-only with passphrase against SAE BSS succeeds via nw_wifi_connect_sae (not nw_wifi_connect).
             mock_bss_mode = MockBssMode::ProtectedSae;
             assert(associate(krq_sae_pass) == 0 && calls == 0 && sae_calls == 1 && !load_auth_state().externalEap);
+
+            // Same-SSID Enterprise BSS + SAE BSS MUST still allow SAE-only join (P2-02 regression).
+            sae_calls = 0; mock_bss_count = 2; mock_bss_mode = MockBssMode::MixedEnterpriseAndSae;
+            assert(associate(krq_sae_pass) == 0 && calls == 0 && sae_calls == 1 && !load_auth_state().externalEap);
             mock_bss_count = 0; mock_bss_mode = MockBssMode::None;
         }
 
@@ -606,25 +641,39 @@ int main() {
             assert(cipher_key_set(bad3) == EINVAL);
         }
         // kCipherKey PMK handoff (cipher 7 / 9):
-        // - Unbound plain BSD ioctl (cipher_key_set -> hasClientGen=false) allows klen==0 clear-key and non-PMK ciphers,
-        //   but MUST reject non-zero PMK/MSK writes with EOPNOTSUPP so stale/unbound writers cannot poison an EAP session.
-        // - Session-bound UserClient path (handle_cipher_key(..., true, clientGen)) validates generation, length, and errno.
+        // - Unbound plain BSD ioctl (cipher_key_set -> hasClientGen=false) MUST reject both PMK/MSK writes
+        //   AND PMK clear (klen==0) with EOPNOTSUPP so stale/unbound writers cannot poison or revoke an EAP session.
+        // - Session-bound UserClient path (handle_cipher_key(..., true, clientGen)) validates generation, length,
+        //   forwards klen==0 clear via nw_wifi_set_pmk(nullptr, 0), and propagates errno on failure.
         uint8_t kbuf[148]{};
         uint32_t klen = 0u, kcipher = 7u;
         memcpy(kbuf + 4, &klen, 4); memcpy(kbuf + 8, &kcipher, 4);
         apple80211req krq = {sizeof kbuf, reinterpret_cast<user_addr_t>(kbuf)};
+        pmk_error = 0; pmk_clear_calls = 0;
+        assert(cipher_key_set(krq) == EOPNOTSUPP && pmk_calls == 0 && pmk_clear_calls == 0);
+        memset(last_pmk, 0x5a, sizeof last_pmk);
+        assert(handle_cipher_key(krq, true, gDisconnectGen) == 0 && pmk_calls == 0 && pmk_clear_calls == 1 && last_pmk[0] == 0);
+        // PMK clear error propagation (ENOTCONN / EINVAL) and stale-gen rejection.
+        pmk_error = -107;
+        assert(handle_cipher_key(krq, true, gDisconnectGen) == ENOTCONN && pmk_clear_calls == 2);
+        pmk_error = -22;
+        assert(handle_cipher_key(krq, true, gDisconnectGen) == EINVAL && pmk_clear_calls == 3);
         pmk_error = 0;
-        assert(cipher_key_set(krq) == 0 && pmk_calls == 0);   // klen==0 clear-key succeeds without invoking nw_wifi_set_pmk
-        assert(handle_cipher_key(krq, true, gDisconnectGen) == 0 && pmk_calls == 0);
+        assert(handle_cipher_key(krq, true, gDisconnectGen - 1) == ENOTCONN && pmk_clear_calls == 3);
         klen = 32u; memcpy(kbuf + 4, &klen, 4);
         for (uint8_t i = 0; i < 32; ++i) kbuf[16 + i] = static_cast<uint8_t>(0xa0u + i);
         // Plain BSD ioctl (no session binding) MUST reject non-zero PMK (cipher 7) and MSK (cipher 9) with EOPNOTSUPP.
         assert(cipher_key_set(krq) == EOPNOTSUPP && pmk_calls == 0);
         kcipher = 9u; klen = 64u; memcpy(kbuf + 4, &klen, 4); memcpy(kbuf + 8, &kcipher, 4);
         assert(cipher_key_set(krq) == EOPNOTSUPP && pmk_calls == 0);
-        // Session-bound UserClient accepts valid 32B PMK (cipher 7).
+        // Session-bound UserClient accepts valid 32B PMK (cipher 7) and revokes it on klen==0.
         kcipher = 7u; klen = 32u; memcpy(kbuf + 4, &klen, 4); memcpy(kbuf + 8, &kcipher, 4);
         assert(handle_cipher_key(krq, true, gDisconnectGen) == 0 && pmk_calls == 1 && last_pmk[0] == 0xa0u && last_pmk[31] == 0xbfu);
+        klen = 0u; memcpy(kbuf + 4, &klen, 4);
+        assert(handle_cipher_key(krq, true, gDisconnectGen) == 0 && pmk_clear_calls == 4 && last_pmk[0] == 0 && last_pmk[31] == 0);
+        klen = 32u; memcpy(kbuf + 4, &klen, 4);
+        assert(handle_cipher_key(krq, true, gDisconnectGen) == 0 && pmk_calls == 2 && last_pmk[0] == 0xa0u && last_pmk[31] == 0xbfu);
+        pmk_calls = 1; // keep baseline counter aligned for subsequent assertions
         // Valid 32B PMK with truncated outer buffer (< 48B) MUST fail EINVAL.
         {
             apple80211req trunc32 = {40, reinterpret_cast<user_addr_t>(kbuf)};

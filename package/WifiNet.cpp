@@ -797,7 +797,7 @@ struct BssSecurityInfo {
 };
 BssSecurityInfo classify_bss_security(const uint8_t *ssid, size_t ssid_len, const uint8_t *bssid) {
   nw_bss_info b;
-  bool seenOpen = false, seenProtected = false, seenMalformed = false, seenSae = false;
+  bool seenOpen = false, seenProtected = false, seenMalformed = false, seenSae = false, seenEnterprise = false;
   for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i) {
     if (nw_wifi_bss_get(i, &b)) continue;
     if (sheng_wifi_held_stale(b.age_ms)) continue;
@@ -832,7 +832,7 @@ BssSecurityInfo classify_bss_security(const uint8_t *ssid, size_t ssid_len, cons
       if (acnt > (elen - pos) / 4) continue;
       for (unsigned k = 0; k < acnt; ++k, pos += 4) {
         if (rsn[pos] == 0x00 && rsn[pos + 1] == 0x0f && rsn[pos + 2] == 0xac) {
-          if (rsn[pos + 3] == 1 || rsn[pos + 3] == 5) return { BssSecurity::Enterprise8021x, false };
+          if (rsn[pos + 3] == 1 || rsn[pos + 3] == 5) seenEnterprise = true;
           if (rsn[pos + 3] == 8 || rsn[pos + 3] == 9 || rsn[pos + 3] == 24) seenSae = true;
         }
       }
@@ -842,6 +842,7 @@ BssSecurityInfo classify_bss_security(const uint8_t *ssid, size_t ssid_len, cons
     else if (malformedIe) seenMalformed = true;
     else seenOpen = true;
   }
+  if (seenEnterprise) return { BssSecurity::Enterprise8021x, seenSae };
   if (seenProtected) return { BssSecurity::ProtectedNon8021x, seenSae };
   if (seenMalformed) return { BssSecurity::Unknown, false };
   if (seenOpen) return { BssSecurity::Open, false };
@@ -875,14 +876,12 @@ int handle_cipher_key(const apple80211req &rq, bool hasClientGen, uint64_t clien
   memcpy(&klen, kbuf + 4, 4); memcpy(&kcipher, kbuf + 8, 4);
   int rc = 0;
   if (kcipher == 7 || kcipher == 9) {
-    if (klen == 0) {
-      log(6, "wifi-net: kCipherKey PMK clear cipher %u", kcipher);
-    } else if (!hasClientGen) {
-      // Non-zero PMK/MSK installation must come through the session-bound UserClient
-      // (sheng_wifi_cipher_key_for_gen) so stale writers cannot poison a new session.
+    if (!hasClientGen) {
+      // Both PMK/MSK installation and PMK clear must come through the session-bound UserClient
+      // (sheng_wifi_cipher_key_for_gen) so stale/unbound writers cannot poison or revoke an EAP session.
       log(6, "wifi-net: kCipherKey PMK rejected without session binding (cipher %u len %u)", kcipher, klen);
       rc = EOPNOTSUPP;
-    } else if ((klen != 32 && klen != 64) || klen > rq.req_len - 16) {
+    } else if (klen != 0 && ((klen != 32 && klen != 64) || klen > rq.req_len - 16)) {
       log(6, "wifi-net: kCipherKey PMK invalid len %u (req_len %u)", klen, rq.req_len);
       rc = EINVAL;
     } else {
@@ -896,6 +895,11 @@ int handle_cipher_key(const apple80211req &rq, bool hasClientGen, uint64_t clien
       } else if (!&nw_wifi_set_pmk) {
         log(6, "wifi-net: kCipherKey PMK cipher %u len %u -> ENOTSUP", kcipher, klen);
         rc = EOPNOTSUPP;
+      } else if (klen == 0) {
+        int r = nw_wifi_set_pmk(nullptr, 0);
+        if (!r) sheng_wifi_wake();
+        else rc = wifi_pmk_errno(r);
+        log(6, "wifi-net: kCipherKey PMK clear cipher %u -> %d", kcipher, r);
       } else {
         // RFC 5247 / IEEE 802.11i: 32-byte PMK directly, or first 32 bytes of 64-byte MSK.
         int r = nw_wifi_set_pmk(kbuf + 16, 32);
@@ -1644,9 +1648,19 @@ void autoJoin(void *, wait_result_t) {
       if (!nw_wifi_bss_get(i, &b) && b.ssid_len == sl && !memcmp(b.ssid, ssid, sl)) { found = true; break; }
     log(6, "wifi-net: auto join round %u: %d networks seen, wanted one %s", round, nw_wifi_bss_count(), found ? "found" : "not found");
     if (found) {
-      store_auth_state({ hasPsk ? 0x10u : 0u, false, hasPsk });
-      const int r = nw_wifi_connect(reinterpret_cast<const uint8_t *>(ssid), sl, nullptr, hasPsk ? psk : nullptr, hasPsk ? pl : 0);
-      if (r) clear_auth_state();
+      int r = -16;
+      {
+        StateLockGuard guard(gLock);
+        if ((!__atomic_load_n(&gUserJoin, __ATOMIC_ACQUIRE) || keep) &&
+            __atomic_load_n(&gPower, __ATOMIC_ACQUIRE)) {
+          nw_wifi_status current; nw_wifi_status_get(&current);
+          if (current.state < NW_STA_AUTH && !nw_wifi_teardown_pending()) {
+            store_auth_state({ hasPsk ? 0x10u : 0u, false, hasPsk });
+            r = nw_wifi_connect(reinterpret_cast<const uint8_t *>(ssid), sl, nullptr, hasPsk ? psk : nullptr, hasPsk ? pl : 0);
+            if (r) clear_auth_state();
+          }
+        }
+      }
       log(6, "wifi-net: auto join requested: %d", r);
     }
     else nw_wifi_scan(nullptr, 0);
