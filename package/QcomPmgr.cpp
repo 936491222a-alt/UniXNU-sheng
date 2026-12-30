@@ -700,25 +700,33 @@ extern "C" int qcom_pmgr_mode_control(int set, uint32_t value) {
 
 // Thread context: called from ShengSleep kIOMessageSystemWillSleep.
 extern "C" int qcom_pmgr_sleep_prepare(int) {
-    const QcomPmgrMode mode = static_cast<QcomPmgrMode>(__atomic_load_n(&gPmgr.mode, __ATOMIC_ACQUIRE));
     IOLock *l = getLock();
     if (!l) return QcomPmgrErrIo;
     IOLockLock(l);
     ensureInitLocked();
+    const QcomPmgrMode mode = static_cast<QcomPmgrMode>(__atomic_load_n(&gPmgr.mode, __ATOMIC_ACQUIRE));
+    __atomic_store_n(&gPmgr.sleepArmed, 0u, __ATOMIC_RELEASE);
+    if (gPmgr.sleepTcsDirty) {
+        const int clrRc = clearSleepTcsWithRetryLocked();
+        if (clrRc != 0) {
+            gPmgr.sleepPrepared = true;
+            gPmgr.lastSleepRc = clrRc;
+            IOLockUnlock(l);
+            return clrRc;
+        }
+        gPmgr.sleepPrepared = false;
+    }
     if (gPmgr.sleepPrepared) {
         IOLockUnlock(l);
         return -EBUSY;
     }
-    if (gPmgr.sleepTcsDirty && clearSleepTcsWithRetryLocked() != 0) {
-        __atomic_store_n(&gPmgr.sleepArmed, 0u, __ATOMIC_RELEASE);
-        gPmgr.sleepPrepared = true;
-        IOLockUnlock(l);
-        return -EBUSY;
-    }
-    __atomic_store_n(&gPmgr.sleepArmed, 0u, __ATOMIC_RELEASE);
     if (mode == QCOM_PMGR_MODE_OFF) {
         int rc = 0;
         if (gPmgr.sleepTcsProgrammed) rc = clearSleepTcsWithRetryLocked();
+        if (rc != 0) {
+            gPmgr.sleepPrepared = true;
+            gPmgr.lastSleepRc = rc;
+        }
         IOLockUnlock(l);
         return rc;
     }
@@ -726,12 +734,12 @@ extern "C" int qcom_pmgr_sleep_prepare(int) {
     syncPeerlessArcsLocked();
     const int rc = programSleepTcsLocked(false, mode);
     if (rc != 0) {
-        if (gPmgr.sleepTcsProgrammed) {
+        if (gPmgr.sleepTcsProgrammed || gPmgr.sleepTcsDirty) {
             if (clearSleepTcsWithRetryLocked() != 0) {
                 gPmgr.sleepPrepared = true;
             }
-            gPmgr.lastSleepRc = rc;
         }
+        gPmgr.lastSleepRc = rc;
         IOLockUnlock(l);
         return rc;
     }

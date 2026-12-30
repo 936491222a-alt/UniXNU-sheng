@@ -144,6 +144,7 @@ uintptr_t gTlmm;
 uint32_t gSaved[SHENG_SLEEP_GPIO_COUNT], gAsleep[SHENG_SLEEP_GPIO_COUNT];
 volatile int gLidClosedAtSleep;
 volatile int gSource;   // sheng_wake_source of the last wake
+volatile uint32_t gPmgrSleepBlockDeep;
 const uint32_t kWakeSpis[] = {SHENG_SLEEP_LID_INTID, SHENG_SLEEP_POWER_INTID};
 
 volatile uint32_t *reg(uint32_t gpio, uint32_t offset) {
@@ -211,7 +212,10 @@ void tick() {
 const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeSpis, sizeof kWakeSpis / sizeof kWakeSpis[0], tick, 10};
 
 // ArmCpu's deep wait (platform-sleep-psci): the tick above is the watchdog ping, so the watchdog goes off for the sleep instead.
-int tickSuspend() {return boot_reset_watchdog_sleep_suspend ? boot_reset_watchdog_sleep_suspend() : -1;}
+int tickSuspend() {
+    if (__atomic_load_n(&gPmgrSleepBlockDeep, __ATOMIC_ACQUIRE) != 0u) return -1;
+    return boot_reset_watchdog_sleep_suspend ? boot_reset_watchdog_sleep_suspend() : -1;
+}
 void tickResume() {if (boot_reset_watchdog_sleep_resume) boot_reset_watchdog_sleep_resume();}
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -257,7 +261,12 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         sheng_display_standby_sleep_quiesce_gen(sleepGen);
         if (qcom_pmgr_sleep_prepare) {
             const int pmgrRc = qcom_pmgr_sleep_prepare(gLidClosedAtSleep);
-            if (pmgrRc != 0) IOLog("sheng sleep: pmgr prepare failed (%d), atomic clock gating disarmed\n", pmgrRc);
+            if (pmgrRc != 0) {
+                __atomic_store_n(&gPmgrSleepBlockDeep, 1u, __ATOMIC_RELEASE);
+                IOLog("sheng sleep: pmgr prepare failed (%d), deep cluster sleep & clock gating disarmed\n", pmgrRc);
+            } else {
+                __atomic_store_n(&gPmgrSleepBlockDeep, 0u, __ATOMIC_RELEASE);
+            }
         }
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
@@ -271,7 +280,12 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
         if (qcom_pmgr_sleep_restore) {
             const int pmgrRc = qcom_pmgr_sleep_restore();
-            if (pmgrRc != 0) IOLog("sheng sleep: pmgr TCS cleanup deferred (%d), active votes remain frozen\n", pmgrRc);
+            if (pmgrRc != 0) {
+                __atomic_store_n(&gPmgrSleepBlockDeep, 1u, __ATOMIC_RELEASE);
+                IOLog("sheng sleep: pmgr TCS cleanup deferred (%d), active votes remain frozen & deep sleep blocked\n", pmgrRc);
+            } else {
+                __atomic_store_n(&gPmgrSleepBlockDeep, 0u, __ATOMIC_RELEASE);
+            }
         }
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
@@ -300,7 +314,12 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
         if (qcom_pmgr_sleep_restore) {
             const int pmgrRc = qcom_pmgr_sleep_restore();
-            if (pmgrRc != 0) IOLog("sheng sleep: pmgr TCS cleanup deferred (%d), active votes remain frozen\n", pmgrRc);
+            if (pmgrRc != 0) {
+                __atomic_store_n(&gPmgrSleepBlockDeep, 1u, __ATOMIC_RELEASE);
+                IOLog("sheng sleep: pmgr TCS cleanup deferred (%d), active votes remain frozen & deep sleep blocked\n", pmgrRc);
+            } else {
+                __atomic_store_n(&gPmgrSleepBlockDeep, 0u, __ATOMIC_RELEASE);
+            }
         }
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();

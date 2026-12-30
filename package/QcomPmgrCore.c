@@ -64,8 +64,9 @@ static void bind_rpmh_specs(QcomPmgrState *st, const uint8_t *cmd_db, size_t cmd
                         continue; /* fail closed: missing ARC level table */
                     }
                     idx = res.level_count - 1u;
-                } else if (qcom_rpmh_level_index(&res, sp->wake_floor_x, &idx) != QcomRpmhOk) {
-                    continue; /* fail closed: unresolvable wake vlvl */
+                } else if (qcom_rpmh_level_index(&res, sp->wake_floor_x, &idx) != QcomRpmhOk ||
+                           idx >= res.level_count || res.levels[idx] < sp->wake_floor_x) {
+                    continue; /* fail closed: unresolvable or clamped wake vlvl */
                 }
                 if (res.levels[idx] == 0u) {
                     continue; /* fail closed: non-zero wake level resolved to 0 */
@@ -654,10 +655,13 @@ int qcom_pmgr_bcm_batch_update(QcomPmgrState *st, uint32_t client_id,
         return QcomPmgrErrArg;
     }
 
-    /* P2-01: Validate every request and client slot capacity BEFORE mutating any client vote. */
+    /* P2-01 & P2-02: Validate every request, reject duplicate res_idx, and verify slot capacity BEFORE mutating any vote. */
     for (unsigned i = 0u; i < req_count; ++i) {
         const int idx = reqs[i].res_idx;
         if (idx < 0 || (uint32_t)idx >= st->rpmh_count) return QcomPmgrErrArg;
+        for (unsigned j = 0u; j < i; ++j) {
+            if (reqs[j].res_idx == idx) return QcomPmgrErrArg;
+        }
         const QcomPmgrRpmhRes *r = &st->rpmh[idx];
         if (r->kind != QCOM_PMGR_RPMH_BCM || !r->bound) return QcomPmgrErrNotFound;
         if (reqs[i].val_x != 0u || reqs[i].val_y != 0u) {

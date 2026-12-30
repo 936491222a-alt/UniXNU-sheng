@@ -251,21 +251,42 @@ int gTcs = -1;
 // interrupt is not seen still counts (bit 15 of [15]): the WiFi rails show such requests take effect.
 int vote(uint32_t lcx, uint32_t lmx) {
     if (qcom_pmgr_arc_vote_idx) {
+        if (lcx == 0u && lmx == 0u) {
+            int rc1 = gHandedOverLcxReleased ? 0 : qcom_pmgr_arc_vote_idx("lcx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, 0u, 1);
+            for (int tries = 0; rc1 != 0 && tries < 2; ++tries) {
+                rc1 = qcom_pmgr_arc_vote_idx("lcx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, 0u, 1);
+            }
+            if (rc1 == 0) {
+                gHandedOverLcxReleased = true;
+                gVotedLcx = 0u;
+                native_adsp_stats[15] &= ~0xff;
+            } else {
+                IOLog("adsp: lcx.lvl release failed (%d)\n", rc1);
+            }
+            int rc2 = gHandedOverLmxReleased ? 0 : qcom_pmgr_arc_vote_idx("lmx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, 0u, 1);
+            for (int tries = 0; rc2 != 0 && tries < 2; ++tries) {
+                rc2 = qcom_pmgr_arc_vote_idx("lmx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, 0u, 1);
+            }
+            if (rc2 == 0) {
+                gHandedOverLmxReleased = true;
+                gVotedLmx = 0u;
+                native_adsp_stats[15] &= ~0xff00;
+            } else {
+                IOLog("adsp: lmx.lvl release failed (%d)\n", rc2);
+            }
+            return rc1 != 0 ? rc1 : rc2;
+        }
+        gHandedOverLcxReleased = false;
+        gHandedOverLmxReleased = false;
+        gHandoverAttempts = 0u;
         const uint32_t prevLcx = gVotedLcx;
         const int rc1 = qcom_pmgr_arc_vote_idx("lcx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, lcx, 1);
         if (rc1 != 0) return rc1;
         int rc2 = qcom_pmgr_arc_vote_idx("lmx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, lmx, 1);
-        if (rc2 != 0 && lcx == 0u && lmx == 0u) {
-            rc2 = qcom_pmgr_arc_vote_idx("lmx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, lmx, 1);
-        }
         if (rc2 != 0) {
-            if (lcx != 0u || lmx != 0u) {
-                int rb = qcom_pmgr_arc_vote_idx("lcx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, prevLcx, 1);
-                if (rb != 0) rb = qcom_pmgr_arc_vote_idx("lcx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, prevLcx, 1);
-                if (rb != 0) IOLog("adsp: lcx.lvl rollback to %u failed (%d)\n", prevLcx, rb);
-            } else {
-                gVotedLcx = 0u;
-            }
+            int rb = qcom_pmgr_arc_vote_idx("lcx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, prevLcx, 1);
+            if (rb != 0) rb = qcom_pmgr_arc_vote_idx("lcx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, prevLcx, 1);
+            if (rb != 0) IOLog("adsp: lcx.lvl rollback to %u failed (%d)\n", prevLcx, rb);
             return rc2;
         }
         gVotedLcx = lcx;
@@ -399,6 +420,9 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
 // ---- events ----
 uint32_t gSlave;
 bool gHandedOver;
+bool gHandedOverLcxReleased;
+bool gHandedOverLmxReleased;
+uint32_t gHandoverAttempts;
 void serviceSmp2p() {
     uint32_t value = 0, changed = 0;
     bool ring = false;
@@ -413,9 +437,11 @@ void serviceSmp2p() {
     gSlave = value;
     native_adsp_stats[3] = (int32_t)value;
     if ((changed & value & kFatal)) readCrashReason();
-    if ((value & kHandover) && !gHandedOver) {
-        gHandedOver = true;
-        vote(0, 0);  // the DSP holds its own votes now
+    if ((value & kHandover) && !gHandedOver && gHandoverAttempts < 8u) {
+        gHandoverAttempts++;
+        if (vote(0, 0) == 0) {
+            gHandedOver = true;  // the DSP holds its own votes now
+        }
     }
 }
 

@@ -275,15 +275,20 @@ static int test_boot_and_gdsc(void)
           st.gdsc[SM8550_PMGR_GDSC_MDSS_CORE].hw_on == 0u);
     hw.fail_read32 = 0;
 
-    /* P2-02: GDSC enable timeout restores original collapse bit and keeps refcount 0 */
-    mock_set(&hw, SM8550_PMGR_DOM_GCC, 0x6b004u,
-             QCOM_PMGR_GDSC_SW_COLLAPSE | QCOM_PMGR_GDSC_RETAIN_FF_ENABLE);
+    /* P2-02 / P2-04: VOTABLE GDSC enable timeout restores collapse_ctrl (0x52020) and re-probes */
+    mock_set(&hw, SM8550_PMGR_DOM_GCC, 0x52020u, 0x17u);
+    mock_set(&hw, SM8550_PMGR_DOM_GCC, 0x6b004u, QCOM_PMGR_GDSC_RETAIN_FF_ENABLE);
     mock_set(&hw, SM8550_PMGR_DOM_GCC, 0x6b008u, 0u);
+    hw.log_count = 0u;
     hw.skip_gdsc_sync = 1;
     CHECK(qcom_pmgr_gdsc_get(&st, &io, SM8550_PMGR_GDSC_PCIE_0) == QcomPmgrErrTimeout);
     CHECK(st.gdsc[SM8550_PMGR_GDSC_PCIE_0].refcount == 0u);
-    CHECK(mock_get(&hw, SM8550_PMGR_DOM_GCC, 0x6b004u) ==
-          (QCOM_PMGR_GDSC_SW_COLLAPSE | QCOM_PMGR_GDSC_RETAIN_FF_ENABLE));
+    CHECK(st.gdsc[SM8550_PMGR_GDSC_PCIE_0].hw_probed == 1u &&
+          st.gdsc[SM8550_PMGR_GDSC_PCIE_0].hw_on == 0u);
+    CHECK(mock_get(&hw, SM8550_PMGR_DOM_GCC, 0x52020u) == 0x17u);
+    CHECK(hw.log_count == 2u &&
+          hw.log[0].dom == SM8550_PMGR_DOM_GCC && hw.log[0].off == 0x52020u && hw.log[0].val == 0x16u &&
+          hw.log[1].dom == SM8550_PMGR_DOM_GCC && hw.log[1].off == 0x52020u && hw.log[1].val == 0x17u);
     hw.skip_gdsc_sync = 0;
     return 0;
 }
@@ -403,13 +408,20 @@ static int test_rpmh_vcd_vrm_and_guards(void)
     CHECK(n == 3u);
     qcom_pmgr_commit_hw(&st, r_ldo9);
 
-    /* P1-3 & P2-01: Batch update refuses unbound BCM atomically without mutating MC0 */
+    /* P1-3 & P2-01 & P2-02: Batch update refuses unbound or duplicate BCM atomically without mutating MC0 */
     st.rpmh[r_sh0].bound = 0u;
     QcomPmgrBcmVoteReq badReqs[2] = {{r_mc0, 8191u, 8191u, 1}, {r_sh0, 8191u, 8191u, 1}};
     CHECK(qcom_pmgr_bcm_batch_update(&st, SHENG_PMGR_CLIENT_CPUFREQ, badReqs, 2u, 0, cmds, 8u, &n) == QcomPmgrErrNotFound);
     CHECK(st.rpmh[r_mc0].votes[SHENG_PMGR_CLIENT_CPUFREQ].active == 0u &&
-          st.rpmh[r_mc0].votes[SHENG_PMGR_CLIENT_CPUFREQ].x == 0u);
+          st.rpmh[r_mc0].votes[SHENG_PMGR_CLIENT_CPUFREQ].val_x == 0u &&
+          st.rpmh[r_mc0].votes[SHENG_PMGR_CLIENT_CPUFREQ].val_y == 0u);
     st.rpmh[r_sh0].bound = 1u;
+
+    QcomPmgrBcmVoteReq dupReqs[2] = {{r_mc0, 8191u, 8191u, 1}, {r_mc0, 4096u, 4096u, 1}};
+    CHECK(qcom_pmgr_bcm_batch_update(&st, SHENG_PMGR_CLIENT_CPUFREQ, dupReqs, 2u, 0, cmds, 8u, &n) == QcomPmgrErrArg);
+    CHECK(st.rpmh[r_mc0].votes[SHENG_PMGR_CLIENT_CPUFREQ].active == 0u &&
+          st.rpmh[r_mc0].votes[SHENG_PMGR_CLIENT_CPUFREQ].val_x == 0u &&
+          st.rpmh[r_mc0].votes[SHENG_PMGR_CLIENT_CPUFREQ].val_y == 0u);
 
     /* Multi-BCM VCD batch commit grouping (MC0 + ACV share VCD 0) */
     QcomPmgrBcmVoteReq reqs[3] = {
@@ -530,6 +542,15 @@ static int test_rpmh_vcd_vrm_and_guards(void)
         const uint16_t zero_len = 0u;
         memcpy(db_bad + 144u + 24u * 1u + 20u, &zero_len, 2); /* mxc.lvl len = 0 */
         QcomPmgrState badSt;
+        qcom_pmgr_init(&badSt, soc, board);
+        CHECK(qcom_pmgr_bind_cmd_db(&badSt, db_bad, sizeof db_bad) == QcomPmgrOk);
+        CHECK(badSt.rpmh[r_mxc].bound == 0u);
+        CHECK(qcom_pmgr_build_sleep_tcs(&badSt, QCOM_PMGR_MODE_S3, 16u, &plan) == QcomPmgrErrCoupledRail);
+
+        /* Clamped wake_floor_x: mxc.lvl max=128 < required wake_floor_x=256 MUST fail closed */
+        memcpy(db_bad, db, sizeof db_bad);
+        const uint16_t short_len = 5u * (uint16_t)sizeof(uint16_t); /* {0, 16, 48, 64, 128} */
+        memcpy(db_bad + 144u + 24u * 1u + 20u, &short_len, 2);
         qcom_pmgr_init(&badSt, soc, board);
         CHECK(qcom_pmgr_bind_cmd_db(&badSt, db_bad, sizeof db_bad) == QcomPmgrOk);
         CHECK(badSt.rpmh[r_mxc].bound == 0u);
