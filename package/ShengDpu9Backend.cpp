@@ -788,6 +788,7 @@ struct Dpu9State {
     uint32_t refreshFrcOk = 0u;
     uint32_t refreshFrcFail = 0u;
     uint32_t refreshFrcLastErr = 0u;
+    bool refreshFault = false;
 };
 
 Dpu9State gDpu9;
@@ -1876,6 +1877,7 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     // now latched the prior mask, retire/promote it; otherwise keep pendingFlushMask and
     // slot protection intact so present/poll cannot drop protection on a still-scanning buffer.
     st->refreshHz = refreshModeForHz(hz) ? hz : kShengDefaultHz;
+    st->refreshFault = false;
     st->started = true;
     st->hasLayout = false;
     if (st->stopNeedsDetach) {
@@ -2651,11 +2653,7 @@ static bool dpu9SetRefreshRate(void *ctx, uint32_t hz) {
     if (!st) return false;
     hwLock();
     const RefreshMode *target = refreshModeForHz(hz);
-    const bool allowed = st->started && target != nullptr;
-    const uint32_t oldHz = st->refreshHz;
-    hwUnlock();
-    if (!allowed) {
-        hwLock();
+    if (!st->started || !target) {
         ++st->refreshFailures;
         st->refreshLastErr = 1u;
         st->refreshLastHz = hz;
@@ -2674,10 +2672,10 @@ static bool dpu9SetRefreshRate(void *ctx, uint32_t hz) {
         return false;
     }
 
-    const bool switching = hz != oldHz;
-    const bool frcGroupChanged = switching && refreshFrcGroup(oldHz) != refreshFrcGroup(hz);
+    const uint32_t oldHz = st->refreshHz;
+    const bool switching = (hz != oldHz) || st->refreshFault;
+    const bool frcGroupChanged = (hz != oldHz) && refreshFrcGroup(oldHz) != refreshFrcGroup(hz);
 
-    hwLock();
     bool ok = true;
     uint32_t err = 0u;
     RefreshLatch latch{};
@@ -2707,6 +2705,7 @@ static bool dpu9SetRefreshRate(void *ctx, uint32_t hz) {
         }
         if (latch.pending) {
             if (!mmio.entered()) {
+                st->refreshFault = true;
                 if (ok) err = 2u;
                 ok = false;
             } else {
@@ -2715,21 +2714,42 @@ static bool dpu9SetRefreshRate(void *ctx, uint32_t hz) {
                     err = finErr;
                     ok = false;
                 }
-                if (!ok && finErr == 0u) {
+                if (!ok) {
+                    bool rolledBack = false;
                     if (const RefreshMode *oldMode = refreshModeForHz(oldHz)) {
                         RefreshLatch rbLatch{};
-                        if (dpu9SwitchRefreshLocked(*st, *oldMode, hz, false, rbLatch) == 0u && rbLatch.pending) {
-                            (void)dpu9FinishRefreshLocked(*st, rbLatch);
+                        const uint32_t rbSw = dpu9SwitchRefreshLocked(*st, *oldMode, hz, false, rbLatch);
+                        uint32_t rbFin = 0u;
+                        if (rbSw == 0u && rbLatch.pending) {
+                            rbFin = dpu9FinishRefreshLocked(*st, rbLatch);
+                        }
+                        rolledBack = (rbSw == 0u && rbFin == 0u);
+                        if (rolledBack && frcGroupChanged && postCalled && postRc == 0 &&
+                            &sheng_display_standby_panel_frc_post) {
+                            if (sheng_display_standby_panel_frc_post(oldHz) != 0) {
+                                rolledBack = false;
+                            }
+                        }
+                    }
+                    if (!rolledBack) {
+                        st->refreshFault = true;
+                        err = 11u;
+                        const uint32_t h1 = st->io.rdMdp(st->io.cookie, sm8550_dpu9::kIntf1Base + kIntfHsyncCtl) >> 16;
+                        const uint32_t p1 = st->io.rdMdp(st->io.cookie, sm8550_dpu9::kIntf1Base + kIntfVsyncPeriod);
+                        if (h1 && p1 && (p1 % h1) == 0u) {
+                            if (const RefreshMode *liveMode = refreshModeForTiming(h1, p1 / h1)) {
+                                st->refreshHz = liveMode->hz;
+                            }
                         }
                     }
                 }
             }
         }
     }
-    const bool currentMatchesOld = st->refreshHz == oldHz;
     if (ok) {
-        if (switching && currentMatchesOld) ++st->refreshSwitches;
+        if (switching && st->refreshHz == oldHz) ++st->refreshSwitches;
         st->refreshHz = hz;
+        st->refreshFault = false;
     } else {
         ++st->refreshFailures;
     }

@@ -135,6 +135,13 @@ jobs:
             fi
           }
           CORE_REPO="${INPUT_CORE_REPO:-UniXNU/UniXNU}"
+          case "$CORE_REPO" in
+            UniXNU/UniXNU|936491222a-alt/UniXNU) ;;
+            *)
+              echo "Disallowed core_repo: $CORE_REPO" >&2
+              exit 1
+              ;;
+          esac
           CORE_REF=$(resolve_ref "$CORE_REPO" "$INPUT_CORE_REF" "$PIN_UNIXNU")
           NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "$INPUT_NATIVEMETAL_REF" "$PIN_NATIVEMETAL")
           UEFI_REF="$PIN_UEFI"
