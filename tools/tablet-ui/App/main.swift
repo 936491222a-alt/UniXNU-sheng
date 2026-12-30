@@ -6,6 +6,7 @@ import AppKit
 import Carbon.HIToolbox
 import Combine
 import CoreGraphics
+import Darwin
 
 @MainActor
 final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -56,9 +57,7 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if isLoginWindowSession {
             // LoginWindow (root) session: no NSStatusItem (no SystemUIServer on loginwindow),
-            // relax log permissions so Aqua instance can also write, and show keyboard explicitly.
-            chmod("/tmp/sheng-tablet-ui.log", 0o666)
-            chmod("/tmp/sheng-tablet-ui.err", 0o666)
+            // and show keyboard explicitly.
             NSWorkspace.shared.notificationCenter.addObserver(
                 self, selector: #selector(loginWindowSessionBecameActive),
                 name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
@@ -292,13 +291,20 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
-// Redirect stdout/stderr to per-user log file (never use launchd StandardOutPath in /tmp — causes EX_CONFIG 78).
+// Redirect stdout/stderr to per-user private log file (0600, O_NOFOLLOW; never /tmp).
 if let logDir = NSHomeDirectory() as NSString? {
     let dir = (logDir as String) + "/Library/Logs"
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
     let path = dir + "/ShengTabletUI.log"
-    freopen(path, "a", stdout)
-    freopen(path, "a", stderr)
+    let fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0o600)
+    if fd >= 0 {
+        fchmod(fd, 0o600)
+        dup2(fd, STDOUT_FILENO)
+        dup2(fd, STDERR_FILENO)
+        if fd != STDOUT_FILENO && fd != STDERR_FILENO {
+            close(fd)
+        }
+    }
 }
 MainActor.assumeIsolated {
     let app = NSApplication.shared

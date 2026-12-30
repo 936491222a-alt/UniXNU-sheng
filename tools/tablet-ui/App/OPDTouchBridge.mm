@@ -134,7 +134,6 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
         _cgPrevModUsages = [NSMutableSet set];
         _liveHidDevices = [NSMutableSet set];
         _builtinDisplayID = shengResolveBuiltinDisplayIDObjC();
-        _displayRotationDeg = (int32_t)lrint(CGDisplayRotation(_builtinDisplayID));
     }
     return self;
 }
@@ -199,7 +198,6 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
         fflush(stdout);
     }
     [self startExternalKeyboardMonitor];
-    _displayRotationDeg = (int32_t)lrint(CGDisplayRotation(_builtinDisplayID));
 }
 
 - (void)stop {
@@ -233,7 +231,6 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
 
 - (void)refreshNow {
     _builtinDisplayID = shengResolveBuiltinDisplayIDObjC();
-    _displayRotationDeg = (int32_t)lrint(CGDisplayRotation(_builtinDisplayID));
     NSString *pref = self.currentBackendSetting;
     if (_started && !_useKernelVkbd && ![pref isEqualToString:@"cgevent"]) {
         if ([self setupKernelVkbdDevice]) {
@@ -340,12 +337,10 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
                 fflush(stdout);
                 return YES;
             } else {
-                // Open succeeded but Feature 7 failed: still keep it and report exact code for diagnostics.
-                _kbdHidDev = (IOHIDDeviceRef)CFRetain(dev);
-                _lastStatusMessage = msg;
+                IOHIDDeviceClose(dev, kIOHIDOptionsTypeNone);
+                [diag appendFormat:@"setReport=0x%x ", pkr];
                 printf("[sheng-kbd] %s (setReport probe failed)\n", msg.UTF8String);
                 fflush(stdout);
-                return YES;
             }
         }
     }
@@ -1002,12 +997,5 @@ static int shengCountKeyboardInterfacesFallback(void) {
         self.onExternalKeyboardChanged(ext);
     }
 }
-
-#pragma mark - DirectRect stubs (not needed in Route A)
-
-- (BOOL)setDirectTouchRectX0:(uint16_t)x0 y0:(uint16_t)y0 x1:(uint16_t)x1 y1:(uint16_t)y1 flags:(uint8_t)flags { return YES; }
-- (BOOL)syncLogicalPanelFrame:(NSRect)panelFrame inScreenFrame:(NSRect)screenFrame rotationDeg:(int32_t)rotationDeg { return YES; }
-- (BOOL)syncSecondaryLogicalPanelFrame:(NSRect)panelFrame inScreenFrame:(NSRect)screenFrame rotationDeg:(int32_t)rotationDeg { return YES; }
-- (BOOL)clearDirectTouchRect { return YES; }
 
 @end

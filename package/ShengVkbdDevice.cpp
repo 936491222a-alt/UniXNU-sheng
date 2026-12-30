@@ -8,12 +8,16 @@
 
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOCommandGate.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
+
+extern "C" void proc_selfname(char *buf, int size);
+extern "C" unsigned kauth_getuid(void);
 
 #if defined(__APPLE__)
 #define VKBD_CONST __attribute__((section("__DATA_CONST,__const")))
@@ -245,6 +249,27 @@ class ShengVkbdDevice : public IOHIDDevice {
 public:
     using IOHIDDevice::getReport;
     using IOHIDDevice::setReport;
+    using IOHIDDevice::newUserClient;
+
+    static bool isAuthorizedCaller(task_t task, void *securityID) {
+        if (!task || !securityID) return false;
+        if (task == kernel_task) return true;
+        if (kauth_getuid() == 0 ||
+            IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess) {
+            return true;
+        }
+        if (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeLocalUser) != kIOReturnSuccess) {
+            return false;
+        }
+        OSObject *sandbox = IOUserClient::copyClientEntitlement(task, "com.apple.security.app-sandbox");
+        const bool isSandboxed = (sandbox == kOSBooleanTrue);
+        OSSafeReleaseNULL(sandbox);
+        if (isSandboxed || task != current_task()) return false;
+        char procName[32] = {};
+        proc_selfname(procName, sizeof(procName));
+        procName[sizeof(procName) - 1] = '\0';
+        return strcmp(procName, "ShengTabletUI") == 0;
+    }
 
     // Non-virtual: does not alter the vtable layout.
     void setKindForAllocation(uint32_t k) { kind = k; }
@@ -269,32 +294,52 @@ public:
         return *out ? kIOReturnSuccess : kIOReturnNoMemory;
     }
 
-    IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
-        if (kind != kKindControl) return kIOReturnUnsupported;
-        if (!report || type != kIOHIDReportTypeFeature || (options & 0xff) != kVKBDFeatureReportID) {
-            return kIOReturnUnsupported;
+    IOReturn setProperties(OSObject *) override {
+        return kIOReturnUnsupported;
+    }
+
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           OSDictionary *properties, IOUserClient **handler) override {
+        if (kind == kKindControl && !isAuthorizedCaller(owningTask, securityID)) {
+            sheng_vkbd_stats[4] = sheng_vkbd_stats[4] + 1;
+            return kIOReturnNotPrivileged;
         }
-        uint8_t bytes[12] = {0};
-        bytes[0] = kVKBDFeatureReportID;
-        bytes[1] = 1;
-        if (gVkbdKeyboard) {
-            bytes[2] = gVkbdKeyboard->curMods;
-            memcpy(&bytes[3], gVkbdKeyboard->curKeys, 6);
+        return IOHIDDevice::newUserClient(owningTask, securityID, type, properties, handler);
+    }
+
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           IOUserClient **handler) override {
+        if (kind == kKindControl && !isAuthorizedCaller(owningTask, securityID)) {
+            sheng_vkbd_stats[4] = sheng_vkbd_stats[4] + 1;
+            return kIOReturnNotPrivileged;
         }
-        const IOByteCount len = report->getLength();
-        if (len == 11) return report->writeBytes(0, bytes + 1, 11) == 11 ? kIOReturnSuccess : kIOReturnNoSpace;
-        if (len < 12) return kIOReturnNoSpace;
-        const IOByteCount n = len < 12 ? len : 12;
-        return report->writeBytes(0, bytes, n) == n ? kIOReturnSuccess : kIOReturnNoSpace;
+        return IOService::newUserClient(owningTask, securityID, type, handler);
+    }
+
+    // Never expose live key state over HID Feature getReport.
+    IOReturn getReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits) override {
+        return kIOReturnUnsupported;
     }
 
     IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
-        if (type == kIOHIDReportTypeOutput) return kIOReturnSuccess;  // LED reports on keyboard
+        if (kind != kKindControl) {
+            if (type == kIOHIDReportTypeOutput) return kIOReturnSuccess;  // LED reports on keyboard
+            sheng_vkbd_stats[4] = sheng_vkbd_stats[4] + 1;
+            return kIOReturnUnsupported;
+        }
+        task_t caller = current_task();
+        if (!isAuthorizedCaller(caller, caller)) {
+            sheng_vkbd_stats[4] = sheng_vkbd_stats[4] + 1;
+            return kIOReturnNotPrivileged;
+        }
         if (!report || type != kIOHIDReportTypeFeature) {
             sheng_vkbd_stats[4] = sheng_vkbd_stats[4] + 1;
             return kIOReturnUnsupported;
         }
-        if ((options & 0xff) != 0 && (options & 0xff) != kVKBDFeatureReportID) return kIOReturnUnsupported;
+        if ((options & 0xff) != 0 && (options & 0xff) != kVKBDFeatureReportID) {
+            sheng_vkbd_stats[4] = sheng_vkbd_stats[4] + 1;
+            return kIOReturnUnsupported;
+        }
 
         FeaturePacket p = {};
         IOByteCount n = report->getLength();
@@ -303,17 +348,11 @@ public:
         if (report->readBytes(0, p.bytes, n) != n) return kIOReturnNoSpace;
         p.length = static_cast<uint32_t>(n);
 
-        if (kind == kKindControl) {
-            ShengVkbdDevice *target = gVkbdKeyboard;
-            if (!target || target->stopping || !target->gate) return kIOReturnOffline;
-            sheng_vkbd_stats[1] = sheng_vkbd_stats[1] + 1;
-            // Runs applyFeatureOnGate on the keyboard instance's gate and curMods/curKeys state.
-            return target->gate->runAction(&ShengVkbdDevice::applyFeatureAction, &p);
-        }
-
-        if (!gate || stopping) return kIOReturnOffline;
+        ShengVkbdDevice *target = gVkbdKeyboard;
+        if (!target || target->stopping || !target->gate) return kIOReturnOffline;
         sheng_vkbd_stats[1] = sheng_vkbd_stats[1] + 1;
-        return gate->runAction(&ShengVkbdDevice::applyFeatureAction, &p);
+        // Runs applyFeatureOnGate on the keyboard instance's gate and curMods/curKeys state.
+        return target->gate->runAction(&ShengVkbdDevice::applyFeatureAction, &p);
     }
 
     bool start(IOService *provider) override {

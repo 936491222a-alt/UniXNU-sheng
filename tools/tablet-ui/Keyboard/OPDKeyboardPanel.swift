@@ -12,7 +12,7 @@ import Foundation
 import QuartzCore
 import SwiftUI
 
-/// Lightweight stdout telemetry logger (flushed immediately into /tmp/opd-touch-ui.log).
+/// Lightweight stdout logger.
 func opdKbdPerfLog(_ msg: String) {
     let ts = String(format: "%.3f", CACurrentMediaTime())
     fputs("[\(ts)] \(msg)\n", stdout)
@@ -266,19 +266,6 @@ enum OPDKeyboardPresentationMode: Int, CaseIterable {
 final class OPDNonActivatingPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
-    var debugEventLogging: Bool = false
-
-    override func sendEvent(_ event: NSEvent) {
-        if debugEventLogging {
-            let t = event.type
-            if t == .directTouch || t == .leftMouseDown || t == .leftMouseUp || t == .gesture || t == .beginGesture || t == .endGesture {
-                let nTouches = (t == .directTouch || t == .gesture) ? event.allTouches().count : 0
-                opdKbdPerfLog(String(format: "[kbd-evt] type=%lu touches=%d pt=(%.1f,%.1f)",
-                                     t.rawValue, nTouches, event.locationInWindow.x, event.locationInWindow.y))
-            }
-        }
-        super.sendEvent(event)
-    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1113,7 +1100,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     private var floatingOrigin: NSPoint?
     private var customCapsuleOrigin: NSPoint?
-    private var lastRectSyncTime: CFTimeInterval = 0
     private var effectiveDark: Bool = true
     private var lastAppliedDark: Bool?
     private var lastBackdropDark: Bool?
@@ -1351,7 +1337,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         imeIPC = ipc
         sendIMEKeyboardState()
 
-        // Screen rotation / HiDPI scale change listener
+        // Screen parameter / HiDPI scale change listener
         let nc = NotificationCenter.default
         observers.append(nc.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -1377,18 +1363,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.applyEffectiveAppearance()
-            }
-        })
-
-        // Remote CLI control notifications (zero-TCC, scriptable for docs/13 visual verification)
-        dncObservers.append(dnc.addObserver(
-            forName: Notification.Name("org.unixnu.opdkbd.Command"),
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            let cmd = (note.object as? String) ?? ""
-            Task { @MainActor [weak self] in
-                self?.handleRemoteCommand(cmd)
             }
         })
 
@@ -1488,191 +1462,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
            let decoded = try? JSONDecoder().decode([OPDCustomShortcut].self, from: data),
            !decoded.isEmpty {
             customShortcuts = decoded
-        }
-    }
-
-    private func handleRemoteCommand(_ cmd: String) {
-        switch cmd {
-        case "show":        show(animated: true)
-        case "hide":        hide(animated: true, manual: true)
-        case "toggle":      toggle()
-        case "docked":      presentationMode = .docked
-        case "floating":    presentationMode = .floating
-        case "split":       presentationMode = .split
-        case "landscape:comfort": landscapeLayoutStyle = .comfort
-        case "landscape:pro":     landscapeLayoutStyle = .pro
-        case "theme:auto":  themeMode = .system
-        case "theme:light": themeMode = .light
-        case "theme:dark":  themeMode = .dark
-        case "context:normal":    applyContextKind(.normal)
-        case "context:url":       applyContextKind(.url)
-        case "context:email":     applyContextKind(.email)
-        case "context:search":    applyContextKind(.search)
-        case "context:password":  applyContextKind(.password)
-        case "context:terminal":  applyContextKind(.terminal)
-        case "context:messaging": applyContextKind(.messaging)
-        case "sound:on":      keySoundEnabled = true
-        case "sound:off":     keySoundEnabled = false
-        case "quicktype:on":  quickTypeEnabled = true
-        case "quicktype:off": quickTypeEnabled = false
-        case "quickpath:on":  quickPathEnabled = true
-        case "quickpath:off": quickPathEnabled = false
-        case "hitbias:on":    dynamicHitBiasEnabled = true
-        case "hitbias:off":   dynamicHitBiasEnabled = false
-        case "layer:letters": keyView.currentLayer = .letters
-        case "layer:numbers": keyView.currentLayer = .numbers
-        case "layer:symbols": keyView.currentLayer = .symbols
-        case "globe:cycle":   keyboardViewDidRequestGlobeTap()
-        case "globe:picker":
-            if isVisible {
-                let anchor = NSRect(x: panel.frame.minX + 95, y: panel.frame.minY + 46, width: 42, height: 36)
-                keyboardViewDidRequestGlobePicker(anchorRectInScreen: anchor)
-            }
-        case "combo:deck":
-            if !isVisible { show(animated: false) }
-            let anchor = NSRect(x: panel.frame.maxX - 96, y: panel.frame.maxY - 34, width: 84, height: 30)
-            keyboardViewDidRequestComboDeck(anchorRectInScreen: anchor)
-        case "combo:close":
-            dismissPopover()
-        case "capsule:on":  showEdgeCapsule = true
-        case "capsule:off": showEdgeCapsule = false
-        case "autopopup:on":  autoPopupEnabled = true
-        case "autopopup:off": autoPopupEnabled = false
-        case "doubletap:on":  doubleTapToShowEnabled = true
-        case "doubletap:off": doubleTapToShowEnabled = false
-        case "extsilence:on":  silenceOnExternalKeyboard = true
-        case "extsilence:off": silenceOnExternalKeyboard = false
-        case "debug:touch:on":
-            keyView.debugTouchLogging = true
-            panel.debugEventLogging = true
-            focusMonitor?.debugLogging = true
-        case "debug:touch:off":
-            keyView.debugTouchLogging = false
-            panel.debugEventLogging = false
-            focusMonitor?.debugLogging = false
-        case "ime:ping":
-            imeIPC?.send(.imePing)
-        case "dump":
-            let f = panel.frame
-            let winList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-            var caretWins = 0
-            for w in winList {
-                let owner = (w[kCGWindowOwnerName as String] as? String) ?? ""
-                if owner.contains("OPDInputMethod") || owner.contains("SCIM") {
-                    let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
-                    if alpha > 0.01 { caretWins += 1 }
-                }
-            }
-            let obj: [String: Any] = [
-                "visible": isVisible,
-                "trusted": AXIsProcessTrusted(),
-                "mode": presentationMode.rawValue,
-                "landscapeStyle": landscapeLayoutStyle.rawValue,
-                "isPortrait": keyView.isPortrait,
-                "ctx": keyView.inputContextKind.rawValue,
-                "isChinese": inputSources.isChineseActive,
-                "sourceID": inputSources.currentSourceID,
-                "sourceName": inputSources.currentSourceName,
-                "isComposing": topBarView.candidateState.isComposing,
-                "preedit": topBarView.candidateState.preedit,
-                "candidates": topBarView.candidateState.candidates,
-                "rebuilds": keyView.keyplaneRebuildCount,
-                "qp": quickPathEnabled,
-                "hitBias": dynamicHitBiasEnabled,
-                "dark": effectiveDark,
-                "caretWins": caretWins,
-                "pongAgeSec": lastIMEPongTime > 0 ? round((CACurrentMediaTime() - lastIMEPongTime) * 1000) / 1000 : -1,
-                "frame": ["x": f.origin.x, "y": f.origin.y, "w": f.width, "h": f.height],
-                "grabberH": keyView.grabberRect.height,
-                "cursorMode": keyView.cursorTrackpadActive,
-                "undoHighlight": topBarView.highlightUndo,
-                "gridExpanded": topBarView.isGridExpanded,
-                "topBarCount": topBarView.debugItemSnapshots().count,
-                "topBarLabels": topBarView.debugItemSnapshots().map { $0.label.isEmpty ? $0.id : $0.label },
-                "keyCount": keyView.cells.count,
-                "sources": inputSources.sources.map { $0.id },
-                "doubleTapEnabled": doubleTapToShowEnabled,
-                "hasExternalKeyboard": bridge?.hasExternalHardwareKeyboard ?? false,
-                "secureInput": inputSources.isSecureEventInputEnabled,
-                "shiftOneShot": keyView.isShiftOneShotActive,
-            ]
-            if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) {
-                try? data.write(to: URL(fileURLWithPath: "/tmp/opd-kbd-state.json"))
-            }
-        case "dump:keys":
-            let scrH = (NSScreen.main ?? NSScreen.screens.first)?.frame.height ?? 840
-            let scrW = (NSScreen.main ?? NSScreen.screens.first)?.frame.width ?? 1260
-            func toTopLeft(_ rect: NSRect, in view: NSView) -> [String: Any] {
-                let winR = view.convert(rect, to: nil)
-                let scrR = panel.convertToScreen(winR)
-                let tlY = scrH - scrR.maxY
-                let cx = scrR.midX
-                let cy = tlY + scrR.height * 0.5
-                return [
-                    "x": round(scrR.minX * 10) / 10,
-                    "y": round(tlY * 10) / 10,
-                    "w": round(scrR.width * 10) / 10,
-                    "h": round(scrR.height * 10) / 10,
-                    "cx": round(cx * 10) / 10,
-                    "cy": round(cy * 10) / 10,
-                    "nx": round((cx / max(scrW, 1)) * 10000) / 10000,
-                    "ny": round((cy / max(scrH, 1)) * 10000) / 10000,
-                ]
-            }
-            var keysArr: [[String: Any]] = []
-            for cell in keyView.cells {
-                var d = toTopLeft(cell.frame, in: keyView)
-                d["id"] = cell.spec.id
-                if case .character(_, _, let lbl, _, let flickLbl, _, _, _) = cell.spec.role {
-                    d["label"] = lbl
-                    if let fl = flickLbl { d["flick"] = fl }
-                }
-                keysArr.append(d)
-            }
-            var candsArr: [[String: Any]] = []
-            for c in topBarView.debugCandidateSnapshots() {
-                var d = toTopLeft(c.frame, in: topBarView)
-                d["idx"] = c.index
-                d["text"] = c.text
-                candsArr.append(d)
-            }
-            var itemsArr: [[String: Any]] = []
-            for it in topBarView.debugItemSnapshots() {
-                var d = toTopLeft(it.frame, in: topBarView)
-                d["id"] = it.id
-                d["label"] = it.label
-                itemsArr.append(d)
-            }
-            let payload: [String: Any] = [
-                "screen": ["w": scrW, "h": scrH],
-                "keys": keysArr,
-                "candidates": candsArr,
-                "topBarItems": itemsArr,
-                "grabber": keyView.grabberRect.isEmpty ? [:] : toTopLeft(keyView.grabberRect, in: keyView),
-            ]
-            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
-                try? data.write(to: URL(fileURLWithPath: "/tmp/opd-kbd-keys.json"))
-            }
-        case "status":
-            let f = panel.frame
-            opdKbdPerfLog(String(format: "[kbd-status] visible=%d trusted=%d mode=%d ctx=%d qt=%d qp=%d sound=%d warm=%d dark=%d capsule=%d auto=%d dbl=%d extkbd=%d frame=(%.0f,%.0f,%.0f,%.0f)",
-                                 isVisible ? 1 : 0, AXIsProcessTrusted() ? 1 : 0,
-                                 presentationMode.rawValue, keyView.inputContextKind.rawValue,
-                                 quickTypeEnabled ? 1 : 0, quickPathEnabled ? 1 : 0, keySoundEnabled ? 1 : 0,
-                                 didWarmUp ? 1 : 0, effectiveDark ? 1 : 0, showEdgeCapsule ? 1 : 0,
-                                 autoPopupEnabled ? 1 : 0, doubleTapToShowEnabled ? 1 : 0,
-                                 (bridge?.hasExternalHardwareKeyboard ?? false) ? 1 : 0,
-                                 f.origin.x, f.origin.y, f.width, f.height))
-        default:
-            if cmd.hasPrefix("snap:") {
-                let path = String(cmd.dropFirst(5))
-                if let rep = containerView.bitmapImageRepForCachingDisplay(in: containerView.bounds) {
-                    containerView.cacheDisplay(in: containerView.bounds, to: rep)
-                    if let png = rep.representation(using: .png, properties: [:]) {
-                        try? png.write(to: URL(fileURLWithPath: path))
-                    }
-                }
-            }
         }
     }
 
@@ -1950,36 +1739,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func syncDirectTouchRectToKernel(panelFrame: NSRect, force: Bool) {
-        let targetFrame: NSRect
-        if isVisible {
-            targetFrame = panelFrame
-        } else if showEdgeCapsule, let cp = edgeCapsulePanel, cp.isVisible {
-            // Keep the tiny 48x48 pt floating edge capsule directly tappable even in Trackpad Mode!
-            targetFrame = cp.frame
-        } else {
-            bridge?.clearDirectTouchRect()
-            return
-        }
-        let now = CACurrentMediaTime()
-        if !force && (now - lastRectSyncTime) < (1.0 / 30.0) { return }
-        lastRectSyncTime = now
-
-        let builtinId = CGDirectDisplayID(bridge?.builtinDisplayID ?? 0)
-        let resolvedId = (builtinId != kCGNullDirectDisplay) ? builtinId : opdResolveBuiltinDisplayID()
-        let scr = opdBuiltinNSScreen(displayID: resolvedId)
-        let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
-        let rot = Int32(CGDisplayRotation(resolvedId).rounded())
-        if isVisible && presentationMode == .split {
-            // Dual direct-touch hit zones (left 40.5% & right 40.5% wings); center 19% gap passes straight through!
-            let wingW = round(targetFrame.width * 0.405)
-            let leftRect = NSRect(x: targetFrame.minX, y: targetFrame.minY, width: wingW, height: targetFrame.height)
-            let rightRect = NSRect(x: targetFrame.maxX - wingW, y: targetFrame.minY, width: wingW, height: targetFrame.height)
-            _ = bridge?.syncLogicalPanelFrame(leftRect, inScreenFrame: sf, rotationDeg: rot)
-            _ = bridge?.syncSecondaryLogicalPanelFrame(rightRect, inScreenFrame: sf, rotationDeg: rot)
-        } else {
-            _ = bridge?.syncLogicalPanelFrame(targetFrame, inScreenFrame: sf, rotationDeg: rot)
-            _ = bridge?.syncSecondaryLogicalPanelFrame(.zero, inScreenFrame: sf, rotationDeg: rot)
-        }
+        // sheng NativeHidInput delivers direct touch natively; no DirectRect routing needed.
     }
 
     private func applyEffectiveAppearance(force: Bool = false) {

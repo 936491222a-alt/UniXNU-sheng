@@ -7,16 +7,6 @@ import CoreGraphics
 
 // MARK: - Display resolution helpers (sheng native landscape 3048x2032)
 
-func shengNormalizeDeg(_ deg: Int) -> Int {
-    let m = ((deg % 360) + 360) % 360
-    switch m {
-    case 45..<135:  return 90
-    case 135..<225: return 180
-    case 225..<315: return 270
-    default:        return 0
-    }
-}
-
 func opdResolveBuiltinDisplayID() -> CGDirectDisplayID {
     var ids = [CGDirectDisplayID](repeating: kCGNullDirectDisplay, count: 16)
     var count: UInt32 = 0
@@ -100,7 +90,6 @@ struct OPDFocusPerfContext {
 @MainActor
 final class OPDFocusMonitor {
     var onFocusedElementChanged: ((OPDInputContextKind) -> Void)?
-    var debugLogging: Bool = false
     private(set) var lastFocusedFrameInScreen: NSRect = .zero
     private(set) var lastInputContextKind: OPDInputContextKind = .normal
 

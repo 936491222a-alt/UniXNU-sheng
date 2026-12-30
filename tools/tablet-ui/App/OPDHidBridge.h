@@ -18,14 +18,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL hasExternalHardwareKeyboard;
 
 @property (nonatomic, readonly) uint32_t builtinDisplayID;
-@property (nonatomic, readonly) int32_t displayRotationDeg;
 
 @property (nonatomic, copy, nullable) void (^onStateChanged)(void);
 @property (nonatomic, copy, nullable) void (^onModeSwitched)(uint32_t newMode);
 @property (nonatomic, copy, nullable) void (^onTogglePanelRequested)(void);
 @property (nonatomic, copy, nullable) void (^onExternalKeyboardChanged)(BOOL connected);
 @property (nonatomic, copy, nullable) void (^onToggleKeyboardRequested)(void);
-@property (nonatomic, copy, nullable) void (^onOrientationHUD)(int32_t deg, BOOL locked, BOOL lockToggleOnly);
 @property (nonatomic, copy, nullable) void (^onControlAction)(NSString *action, NSString *value);
 
 // Zero-TCC edge callback property kept so OPDFocusMonitor-compatible callers link cleanly.
@@ -52,12 +50,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)sendKeyStateMods:(uint8_t)mods keys:(nullable const uint8_t *)keys count:(uint32_t)count;
 - (BOOL)sendConsumerTap:(uint16_t)usage;
 - (BOOL)clearAllKeys;
-
-// DirectRect is only needed for OPPO trackpad/keyboard touch-routing split (not in Route A).
-- (BOOL)setDirectTouchRectX0:(uint16_t)x0 y0:(uint16_t)y0 x1:(uint16_t)x1 y1:(uint16_t)y1 flags:(uint8_t)flags;
-- (BOOL)syncLogicalPanelFrame:(NSRect)panelFrame inScreenFrame:(NSRect)screenFrame rotationDeg:(int32_t)rotationDeg;
-- (BOOL)syncSecondaryLogicalPanelFrame:(NSRect)panelFrame inScreenFrame:(NSRect)screenFrame rotationDeg:(int32_t)rotationDeg;
-- (BOOL)clearDirectTouchRect;
 
 @end
 

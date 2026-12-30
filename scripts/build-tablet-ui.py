@@ -17,15 +17,42 @@ root = Path(__file__).resolve().parents[1]
 if len(sys.argv) != 2:
     raise SystemExit('usage: build-tablet-ui.py OUTPUT')
 
-out = Path(sys.argv[1]).resolve()
+raw_out = Path(sys.argv[1])
+if raw_out.is_symlink():
+    raise SystemExit(f'Refusing symlink output path: {raw_out}')
+out = raw_out.resolve()
+home = Path.home().resolve()
+unsafe_paths = {Path(out.anchor).resolve(), root.resolve(), home, *root.resolve().parents, *home.parents}
+if out in unsafe_paths:
+    raise SystemExit(f'Refusing unsafe output path: {out}')
 src = root / 'tools/tablet-ui'
 work = root / 'build/tablet-ui-work'
 
+expected_outputs = {
+    'ShengTabletUI.app',
+    'bin',
+    'install.sh',
+    'uninstall.sh',
+    'org.unixnu.sheng-tablet-ui.plist',
+    'README.md',
+    'SHA256SUMS',
+}
 if out.exists():
-    shutil.rmtree(out)
+    if not out.is_dir():
+        raise SystemExit(f'Output path exists and is not a directory: {out}')
+    unexpected = sorted(p.name for p in out.iterdir() if p.name not in expected_outputs)
+    if unexpected:
+        raise SystemExit(f'Refusing to overwrite non-empty directory with unexpected entries {unexpected}: {out}')
+    for item in list(out.iterdir()):
+        if item.is_dir() and not item.is_symlink():
+            shutil.rmtree(item)
+        else:
+            item.unlink()
+else:
+    out.mkdir(parents=True)
+
 if work.exists():
     shutil.rmtree(work)
-out.mkdir(parents=True)
 work.mkdir(parents=True)
 
 

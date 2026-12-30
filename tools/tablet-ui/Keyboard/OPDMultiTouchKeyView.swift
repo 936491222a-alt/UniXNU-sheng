@@ -317,7 +317,6 @@ final class OPDMultiTouchKeyView: NSView {
             }
         }
     }
-    var debugTouchLogging: Bool = false
 
     private func syncEngineFlags() {
         stateMachine.isChineseActive = isChineseActive
@@ -843,11 +842,6 @@ final class OPDMultiTouchKeyView: NSView {
             soundEngine.play(.delete)
         default:
             soundEngine.play(.modifier)
-        }
-
-        if debugTouchLogging {
-            opdKbdPerfLog(String(format: "[kbd-touch] down src=%@ key=%@ pt=(%.1f,%.1f) active=%d",
-                                 source, cell.spec.id, pt.x, pt.y, contacts.count + 1))
         }
 
         quickTapQueue.removeAll { $0.isCursorStep }
