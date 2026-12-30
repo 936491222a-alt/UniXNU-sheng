@@ -35,12 +35,12 @@ int qcom_pmgr_bcm_vote(const char *name, uint32_t client_id, uint32_t vx, uint32
 int qcom_pmgr_bcm_vote_kbps(const char *name, uint32_t client_id, uint64_t kbps_x, uint64_t kbps_y,
                             uint32_t buswidth, uint32_t *out_vote, int allow_sleep_drop);
 int qcom_pmgr_bcm_batch_kbps(uint32_t client_id, const char *const *names, const uint64_t *kbps,
-                             const uint32_t *enable_masks, unsigned count, uint32_t *out_votes,
-                             int allow_sleep_drop);
+                             const uint32_t *enable_masks, const uint32_t *buswidths, unsigned count,
+                             uint32_t *out_votes, int allow_sleep_drop);
 int qcom_pmgr_gdsc_get_by_id(uint32_t id);
 int qcom_pmgr_gdsc_put_by_id(uint32_t id, int for_suspend);
 int qcom_pmgr_mode_control(int set, uint32_t value);
-void qcom_pmgr_sleep_prepare(int lid_closed);
+int qcom_pmgr_sleep_prepare(int lid_closed);
 void qcom_pmgr_sleep_restore(void);
 void qcom_pmgr_platform_sleep_enter(void);
 void qcom_pmgr_platform_sleep_exit(void);

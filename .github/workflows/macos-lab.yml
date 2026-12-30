@@ -4,8 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       core_repo:
-        description: UniXNU core GitHub repository (owner/name)
-        type: string
+        description: UniXNU core GitHub repository (allowlisted owner/name)
+        type: choice
+        options: ["UniXNU/UniXNU", "936491222a-alt/UniXNU"]
         default: "UniXNU/UniXNU"
       core_ref:
         description: UniXNU core ref (empty uses pinned configs/companion-pins.toml on tags/main, or matching branch on feature branches)
@@ -135,6 +136,13 @@ jobs:
             fi
           }
           INPUT_CORE_REPO="${INPUT_CORE_REPO:-UniXNU/UniXNU}"
+          case "$INPUT_CORE_REPO" in
+            "UniXNU/UniXNU"|"936491222a-alt/UniXNU") ;;
+            *)
+              echo "Disallowed core_repo: $INPUT_CORE_REPO" >&2
+              exit 1
+              ;;
+          esac
           CORE_REF=$(resolve_ref "$INPUT_CORE_REPO" "$INPUT_CORE_REF" "$PIN_UNIXNU")
           NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "$INPUT_NATIVEMETAL_REF" "$PIN_NATIVEMETAL")
           UEFI_REF="$PIN_UEFI"
@@ -145,6 +153,7 @@ jobs:
           CFG_DIR=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k" || echo "sheng_macos")
           DEFCONFIG=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k_defconfig" || echo "sheng_macos_defconfig")
           {
+            echo "core_repo=$INPUT_CORE_REPO"
             echo "core_ref=$CORE_REF"
             echo "nativemetal_ref=$NATIVEMETAL_REF"
             echo "uefi_ref=$UEFI_REF"
@@ -156,7 +165,7 @@ jobs:
       - name: Check out core sources
         uses: actions/checkout@v4
         with:
-          repository: ${{ inputs.core_repo }}
+          repository: ${{ steps.refs.outputs.core_repo }}
           ref: ${{ steps.refs.outputs.core_ref }}
           path: UniXNU
           submodules: recursive

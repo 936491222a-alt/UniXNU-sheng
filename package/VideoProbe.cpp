@@ -227,10 +227,14 @@ bool vote()
     bool ok = false;
     if (qcom_pmgr_arc_vote && qcom_pmgr_bcm_vote) {
         const bool mxcOk  = qcom_pmgr_arc_vote("mxc.lvl",  1u /* SHENG_PMGR_CLIENT_VIDEO */, kLevelNominal, 1) == 0;
-        const bool mmcxOk = qcom_pmgr_arc_vote("mmcx.lvl", 1u /* SHENG_PMGR_CLIENT_VIDEO */, kLevelNominal, 1) == 0;
-        const bool mm1Ok  = qcom_pmgr_bcm_vote("MM1",      1u /* SHENG_PMGR_CLIENT_VIDEO */, 0u, 1u, 1) == 0;
+        const bool mmcxOk = mxcOk && qcom_pmgr_arc_vote("mmcx.lvl", 1u /* SHENG_PMGR_CLIENT_VIDEO */, kLevelNominal, 1) == 0;
+        const bool mm1Ok  = mmcxOk && qcom_pmgr_bcm_vote("MM1",      1u /* SHENG_PMGR_CLIENT_VIDEO */, 0u, 1u, 1) == 0;
         native_video_stats[14] = (mmcxOk ? 1 : 0) | (mxcOk ? 2 : 0) | (mm1Ok ? 4 : 0);
         ok = mxcOk && mmcxOk && mm1Ok;
+        if (!ok) {
+            if (mmcxOk) (void)qcom_pmgr_arc_vote("mmcx.lvl", 1u /* SHENG_PMGR_CLIENT_VIDEO */, 0u, 1);
+            if (mxcOk)  (void)qcom_pmgr_arc_vote("mxc.lvl",  1u /* SHENG_PMGR_CLIENT_VIDEO */, 0u, 1);
+        }
     }
     v.voted = ok;
     return ok;

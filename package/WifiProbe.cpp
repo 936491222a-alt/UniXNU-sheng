@@ -310,17 +310,21 @@ extern "C" int qcom_pmgr_vrm_vote(const char *name, uint32_t client_id, uint32_t
 extern "C" int qcom_pmgr_bcm_vote(const char *name, uint32_t client_id, uint32_t vx, uint32_t vy, int allow_sleep_drop) __attribute__((weak_import));
 extern "C" int qcom_pmgr_bcm_vote_kbps(const char *name, uint32_t client_id, uint64_t kbps_x, uint64_t kbps_y, uint32_t buswidth, uint32_t *out_vote, int allow_sleep_drop) __attribute__((weak_import));
 extern "C" int qcom_pmgr_gdsc_get_by_id(uint32_t id) __attribute__((weak_import));
+extern "C" int qcom_pmgr_gdsc_put_by_id(uint32_t id, int for_suspend) __attribute__((weak_import));
 
 // [20] bit i: rail i voted via QcomPMGR; [21] RSC id (negative stage on failure)
 int powerRails(bool shared, bool pcie, bool on = true) {
     if (!qcom_pmgr_vrm_vote || !qcom_pmgr_bcm_vote || !qcom_pmgr_bcm_vote_kbps) return -2;
     uint32_t result = 0, enabledMask = 0;
     const uint64_t t0 = mach_absolute_time();
+    bool sharedFail = false;
     for (unsigned step = 0; shared && step < sizeof kRails / sizeof kRails[0]; ++step) {
         const unsigned i = on ? step : (unsigned)(sizeof kRails / sizeof kRails[0]) - 1 - step;
         if (qcom_pmgr_rpmh_addr) native_wifi_pmic[11 + i] = qcom_pmgr_rpmh_addr(kRails[i].name);
         if (qcom_pmgr_vrm_vote(kRails[i].name, 2u /* SHENG_PMGR_CLIENT_WIFI */,
                                kRails[i].millivolts, 7u, on ? 1 : 0, 0) != 0) {
+            sharedFail = true;
+            if (on) break;
             continue;
         }
         result |= 1u << i;
@@ -335,27 +339,52 @@ int powerRails(bool shared, bool pcie, bool on = true) {
         }
         native_wifi_pmic[22] = enabledMask | (apid < 0 ? 0 : 1u << (8 + i)) | waited << 16;
     }
+    if (shared && on && (sharedFail || result != 0x3fu)) {
+        for (unsigned rev = sizeof kRails / sizeof kRails[0]; rev > 0; --rev) {
+            const unsigned i = rev - 1;
+            if (result & (1u << i)) {
+                (void)qcom_pmgr_vrm_vote(kRails[i].name, 2u /* SHENG_PMGR_CLIENT_WIFI */,
+                                         kRails[i].millivolts, 7u, 0, 0);
+            }
+        }
+        native_wifi_stats[20] = 0;
+        return -3;
+    }
+    bool pcieOk = true;
     if (pcie) {
         if (on) {
             uint32_t vote = 0u;
-            if (qcom_pmgr_bcm_vote_kbps("SN7", 2u /* SHENG_PMGR_CLIENT_WIFI */, 2000000ULL, 2000000ULL, 16u, &vote, 1) == 0) {
-                native_wifi_pon[9] = vote | 0x80000000u;
-            } else {
-                native_wifi_pon[9] = 0x40000000u;
+            const bool sn7Ok = qcom_pmgr_bcm_vote_kbps("SN7", 2u /* SHENG_PMGR_CLIENT_WIFI */, 2000000ULL, 2000000ULL, 16u, &vote, 1) == 0;
+            if (sn7Ok) native_wifi_pon[9] = vote | 0x80000000u;
+            else native_wifi_pon[9] = 0x40000000u;
+            const bool sh1Ok = sn7Ok && (qcom_pmgr_bcm_vote("SH1", 2u /* SHENG_PMGR_CLIENT_WIFI */, 0u, 1u, 1) == 0);
+            const bool cn0Ok = sh1Ok && (qcom_pmgr_bcm_vote("CN0", 2u /* SHENG_PMGR_CLIENT_WIFI */, 0u, 1u, 1) == 0);
+            pcieOk = sn7Ok && sh1Ok && cn0Ok;
+            if (!pcieOk) {
+                if (sh1Ok) (void)qcom_pmgr_bcm_vote("SH1", 2u /* SHENG_PMGR_CLIENT_WIFI */, 0u, 0u, 1);
+                if (sn7Ok) (void)qcom_pmgr_bcm_vote("SN7", 2u /* SHENG_PMGR_CLIENT_WIFI */, 0u, 0u, 1);
+                if (shared) {
+                    for (unsigned rev = sizeof kRails / sizeof kRails[0]; rev > 0; --rev) {
+                        const unsigned i = rev - 1;
+                        (void)qcom_pmgr_vrm_vote(kRails[i].name, 2u /* SHENG_PMGR_CLIENT_WIFI */,
+                                                 kRails[i].millivolts, 7u, 0, 0);
+                    }
+                    result = 0;
+                }
             }
-            (void)qcom_pmgr_bcm_vote("SH1", 2u /* SHENG_PMGR_CLIENT_WIFI */, 0u, 1u, 1);
-            (void)qcom_pmgr_bcm_vote("CN0", 2u /* SHENG_PMGR_CLIENT_WIFI */, 0u, 1u, 1);
         } else {
-            (void)qcom_pmgr_bcm_vote("SN7", 2u /* SHENG_PMGR_CLIENT_WIFI */, 0u, 0u, 1);
-            (void)qcom_pmgr_bcm_vote("SH1", 2u /* SHENG_PMGR_CLIENT_WIFI */, 0u, 0u, 1);
-            (void)qcom_pmgr_bcm_vote("CN0", 2u /* SHENG_PMGR_CLIENT_WIFI */, 0u, 0u, 1);
+            const bool sn7Off = qcom_pmgr_bcm_vote("SN7", 2u /* SHENG_PMGR_CLIENT_WIFI */, 0u, 0u, 1) == 0;
+            const bool sh1Off = qcom_pmgr_bcm_vote("SH1", 2u /* SHENG_PMGR_CLIENT_WIFI */, 0u, 0u, 1) == 0;
+            const bool cn0Off = qcom_pmgr_bcm_vote("CN0", 2u /* SHENG_PMGR_CLIENT_WIFI */, 0u, 0u, 1) == 0;
+            pcieOk = sn7Off && sh1Off && cn0Off;
         }
     }
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
     native_wifi_pmic[23] = uint32_t(ns / 1000000);
     native_wifi_stats[20] = result;
-    return shared && result != 0x3f ? -3 : 0;
+    if (shared && (sharedFail || result != 0x3fu)) return -3;
+    return pcieOk ? 0 : -4;
 }
 
 // Wi-Fi holds its vote while PCIe remains live. Bluetooth may power down its
@@ -1556,9 +1585,21 @@ void bringUp(Window &gcc, Window &tlmm) {
     native_wifi_stats[0] = 10;
 
     // QcomPMGR owns GCC+0x52024 sanitization, collapse vote bits, and RETAIN_FF_ENABLE.
+    bool gdsc0Held = false, gdsc1Held = false;
+    auto releaseGdscs = [&]() {
+        if (gdsc1Held && qcom_pmgr_gdsc_put_by_id) (void)qcom_pmgr_gdsc_put_by_id(1u /* SM8550_PMGR_GDSC_PCIE_0_PHY */, 0);
+        if (gdsc0Held && qcom_pmgr_gdsc_put_by_id) (void)qcom_pmgr_gdsc_put_by_id(0u /* SM8550_PMGR_GDSC_PCIE_0 */, 0);
+        gdsc1Held = false;
+        gdsc0Held = false;
+    };
     if (qcom_pmgr_gdsc_get_by_id) {
-        (void)qcom_pmgr_gdsc_get_by_id(0u /* SM8550_PMGR_GDSC_PCIE_0 */);
-        (void)qcom_pmgr_gdsc_get_by_id(1u /* SM8550_PMGR_GDSC_PCIE_0_PHY */);
+        gdsc0Held = qcom_pmgr_gdsc_get_by_id(0u /* SM8550_PMGR_GDSC_PCIE_0 */) == 0;
+        gdsc1Held = gdsc0Held && (qcom_pmgr_gdsc_get_by_id(1u /* SM8550_PMGR_GDSC_PCIE_0_PHY */) == 0);
+        if (!gdsc0Held || !gdsc1Held) {
+            releaseGdscs();
+            native_wifi_stats[0] = -11;
+            return;
+        }
     } else {
         g[kCollapse / 4] &= ~(1u << 0 | 1u << 3);
     }
@@ -1566,7 +1607,7 @@ void bringUp(Window &gcc, Window &tlmm) {
     while (tries++ < 100 && (!(g[kGdsc / 4] & (1u << 31)) || !(g[kPhyGdsc / 4] & (1u << 31)))) IODelay(10);
     uint32_t power = (g[kGdsc / 4] >> 31) | (g[kPhyGdsc / 4] >> 31) << 1;
     native_wifi_stats[11] = power;
-    if (power != 3) {native_wifi_stats[0] = -11; return;}
+    if (power != 3) {releaseGdscs(); native_wifi_stats[0] = -11; return;}
     g[kGdsc / 4] |= kGdscRetainFf;
     g[kPhyGdsc / 4] |= kGdscRetainFf;
     __asm__ volatile("dsb sy" ::: "memory");
@@ -1583,7 +1624,7 @@ void bringUp(Window &gcc, Window &tlmm) {
     g[kVote8 / 4] |= kVote8Bits;
     g[kVote0 / 4] |= kVote0Bits;
     Window clkref = {};
-    if (!mapWindow(clkref, kTcsrClkref, 0x1000)) {native_wifi_stats[0] = -12; return;}
+    if (!mapWindow(clkref, kTcsrClkref, 0x1000)) {releaseGdscs(); native_wifi_stats[0] = -12; return;}
     clkref.va[0x100 / 4] |= 1u;
     release(clkref);
     IODelay(200);
@@ -1591,7 +1632,7 @@ void bringUp(Window &gcc, Window &tlmm) {
     for (unsigned i = 0; i < sizeof kBranches / sizeof kBranches[0]; ++i)
         if (g[kBranches[i] / 4] & (1u << 31)) off |= 1u << i;
     native_wifi_stats[11] = power | off << 8;
-    if (off & ~(1u << 4)) {native_wifi_stats[0] = -12; return;}   // the pipe branch runs only once the PHY drives it
+    if (off & ~(1u << 4)) {releaseGdscs(); native_wifi_stats[0] = -12; return;}   // the pipe branch runs only once the PHY drives it
     pulseReset(g, kPcieBcr);
     pulseReset(g, kPhyBcr);
     native_wifi_stats[0] = 12;

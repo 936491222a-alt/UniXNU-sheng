@@ -580,8 +580,8 @@ bool memBcmTcsComplete(unsigned cmdCount) {
 }
 
 extern "C" int qcom_pmgr_bcm_batch_kbps(uint32_t client_id, const char *const *names, const uint64_t *kbps,
-                                        const uint32_t *enable_masks, unsigned count, uint32_t *out_votes,
-                                        int allow_sleep_drop) __attribute__((weak_import));
+                                        const uint32_t *enable_masks, const uint32_t *buswidths, unsigned count,
+                                        uint32_t *out_votes, int allow_sleep_drop) __attribute__((weak_import));
 
 void reclaimMemBcmInFlight() {
     if (!gMemBcm.ready || !gMemBcm.rscVa || !gMemBcm.inFlight) return;
@@ -613,7 +613,7 @@ bool sendMemBcmTier(uint32_t tier) {
         const uint64_t kbpsArr[3] = {kBps, kBps, 0ull};
         const uint32_t enArr[3] = {0u, 0u, tier >= 2u ? kSm8550AcvPerfmode : 0u};
         uint32_t votes[3] = {};
-        if (qcom_pmgr_bcm_batch_kbps(0u /* SHENG_PMGR_CLIENT_CPUFREQ */, kNames, kbpsArr, enArr, 3u, votes, 1) != 0) {
+        if (qcom_pmgr_bcm_batch_kbps(0u /* SHENG_PMGR_CLIENT_CPUFREQ */, kNames, kbpsArr, enArr, nullptr, 3u, votes, 1) != 0) {
             return false;
         }
         gMemBcm.tier = tier;

@@ -77,7 +77,7 @@ extern "C" volatile uint32_t armcpu_sleep_deep_gicd[2] __attribute__((weak_impor
 extern "C" volatile uint32_t armcpu_core_midr[16] __attribute__((weak_import));                          // ArmCpu
 extern "C" volatile uint32_t armcpu_gic_boot[8] __attribute__((weak_import));                            // ArmCpu
 extern "C" void qcom_pmgr_boot_init(void) __attribute__((weak_import));                                 // QcomPmgr.cpp
-extern "C" void qcom_pmgr_sleep_prepare(int lid_closed) __attribute__((weak_import));                   // QcomPmgr.cpp
+extern "C" int qcom_pmgr_sleep_prepare(int lid_closed) __attribute__((weak_import));                    // QcomPmgr.cpp
 extern "C" void qcom_pmgr_sleep_restore(void) __attribute__((weak_import));                             // QcomPmgr.cpp
 extern "C" void qcom_pmgr_platform_sleep_enter(void) __attribute__((weak_import));                      // QcomPmgr.cpp
 extern "C" void qcom_pmgr_platform_sleep_exit(void) __attribute__((weak_import));                       // QcomPmgr.cpp
@@ -255,7 +255,10 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(1);
         if (sheng_dp_sleep_quiesce) sheng_dp_sleep_quiesce();
         sheng_display_standby_sleep_quiesce_gen(sleepGen);
-        if (qcom_pmgr_sleep_prepare) qcom_pmgr_sleep_prepare(gLidClosedAtSleep);
+        if (qcom_pmgr_sleep_prepare) {
+            const int pmgrRc = qcom_pmgr_sleep_prepare(gLidClosedAtSleep);
+            if (pmgrRc != 0) IOLog("sheng sleep: pmgr prepare failed (%d), atomic clock gating disarmed\n", pmgrRc);
+        }
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
         IOLog("sheng sleep: sleeping, lid %s; wakes by lid %s, power key %s\n", gLidClosedAtSleep ? "closed" : "open",

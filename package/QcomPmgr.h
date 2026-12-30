@@ -294,6 +294,15 @@ int qcom_pmgr_bcm_batch_update(QcomPmgrState *st, uint32_t client_id,
                                const QcomPmgrBcmVoteReq *reqs, unsigned req_count, int force,
                                QcomPmgrRpmhCmd *out_cmds, unsigned max_cmds, unsigned *out_count);
 
+/* Commit cached hardware state only after the active RSC transaction succeeds, and
+ * snapshot/restore a client's prior vote slot to roll back cleanly on failure. */
+void qcom_pmgr_commit_hw(QcomPmgrState *st, int res_idx);
+void qcom_pmgr_commit_hw_batch(QcomPmgrState *st, const int *res_indices, unsigned count);
+int  qcom_pmgr_snapshot_client_vote(const QcomPmgrState *st, int res_idx, uint32_t client_id,
+                                    QcomPmgrClientVote *out_prev);
+void qcom_pmgr_restore_client_vote(QcomPmgrState *st, int res_idx, uint32_t client_id,
+                                   const QcomPmgrClientVote *prev);
+
 /* ---- Unified SLEEP/WAKE TCS synthesis & VCD-preserving emitter ---- */
 int qcom_pmgr_build_sleep_tcs(QcomPmgrState *st, QcomPmgrMode mode, unsigned ncpt,
                               QcomPmgrTcsPlan *plan);

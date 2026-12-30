@@ -333,14 +333,31 @@ static int test_rpmh_vcd_vrm_and_guards(void)
     CHECK(st.rpmh[r_mm0].vcd == 7u && st.rpmh[r_xo].wake_floor_x == 3u && st.rpmh[r_mxc].wake_floor_x == 6u);
     CHECK(st.rpmh[r_mc0].bcm_unit == 4200000u && st.rpmh[r_mc0].bcm_width == 1u);
 
-    /* Shared VRM refcount (ldob15 across WIFI + AUDIO) */
+    /* P1-4: CpuFreq DDR/LLCC bandwidth conversion (buswidth=0 aggregate) vs PCIe SN7 (buswidth=16) */
+    const int r_sn7 = qcom_pmgr_rpmh_find(&st, "SN7");
+    CHECK(r_sn7 >= 0);
+    CHECK(qcom_pmgr_kbps_to_bcm_vote(&st.rpmh[r_mc0], 34400000ULL, 0u) == 8191u);
+    CHECK(qcom_pmgr_kbps_to_bcm_vote(&st.rpmh[r_mc0], 68800000ULL, 0u) == 16381u);
+    CHECK(qcom_pmgr_kbps_to_bcm_vote(&st.rpmh[r_sn7], 2000000ULL, 16u) == 500u);
+
+    /* P1-2: Uncommitted vote failure does NOT pollute hw_valid; retry still emits; commit deduplicates */
     QcomPmgrRpmhCmd cmds[8];
     unsigned n = 0u;
+    QcomPmgrClientVote prevWifi = {0};
+    CHECK(qcom_pmgr_snapshot_client_vote(&st, r_ldo15, SHENG_PMGR_CLIENT_WIFI, &prevWifi) == QcomPmgrOk);
+    CHECK(prevWifi.active == 0u);
     CHECK(qcom_pmgr_vrm_update(&st, r_ldo15, SHENG_PMGR_CLIENT_WIFI, 1800u, 7u, 1, 0, 0, cmds, 3u, &n) == QcomPmgrOk);
-    CHECK(n == 3u && cmds[0].addr == st.rpmh[r_ldo15].address + 8u && cmds[0].val == 7u);
-    CHECK(cmds[1].addr == st.rpmh[r_ldo15].address + 0u && cmds[1].val == 1800u);
-    CHECK(cmds[2].addr == st.rpmh[r_ldo15].address + 4u && cmds[2].val == 1u);
+    CHECK(n == 3u && st.rpmh[r_ldo15].hw_valid == 0u);
+    /* Simulate HW timeout + rollback: Audio must NOT inherit false hw_valid state */
+    qcom_pmgr_restore_client_vote(&st, r_ldo15, SHENG_PMGR_CLIENT_WIFI, &prevWifi);
+    CHECK(st.rpmh[r_ldo15].hw_valid == 0u);
     CHECK(qcom_pmgr_vrm_update(&st, r_ldo15, SHENG_PMGR_CLIENT_AUDIO, 1800u, 7u, 1, 0, 0, cmds, 3u, &n) == QcomPmgrOk);
+    CHECK(n == 3u);
+    qcom_pmgr_commit_hw(&st, r_ldo15);
+    CHECK(st.rpmh[r_ldo15].hw_valid == 1u && st.rpmh[r_ldo15].hw_y == 1u);
+
+    /* Shared VRM refcount (ldob15 across WIFI + AUDIO) after commit */
+    CHECK(qcom_pmgr_vrm_update(&st, r_ldo15, SHENG_PMGR_CLIENT_WIFI, 1800u, 7u, 1, 0, 0, cmds, 3u, &n) == QcomPmgrOk);
     CHECK(n == 0u); /* already on at same mV/mode */
     CHECK(qcom_pmgr_vrm_update(&st, r_ldo15, SHENG_PMGR_CLIENT_WIFI, 1800u, 7u, 0, 0, 0, cmds, 3u, &n) == QcomPmgrOk);
     CHECK(n == 0u); /* AUDIO still holds ldob15 */
@@ -348,6 +365,13 @@ static int test_rpmh_vcd_vrm_and_guards(void)
     /* Sleep-droppable VRM (ldob9) held by Fingerprint */
     CHECK(qcom_pmgr_vrm_update(&st, r_ldo9, SHENG_PMGR_CLIENT_FINGERPRINT, 3000u, 7u, 1, 1, 0, cmds, 3u, &n) == QcomPmgrOk);
     CHECK(n == 3u);
+    qcom_pmgr_commit_hw(&st, r_ldo9);
+
+    /* P1-3: Batch update refuses unbound BCM instead of skipping silently */
+    st.rpmh[r_sh0].bound = 0u;
+    QcomPmgrBcmVoteReq badReqs[2] = {{r_mc0, 8191u, 8191u, 1}, {r_sh0, 8191u, 8191u, 1}};
+    CHECK(qcom_pmgr_bcm_batch_update(&st, SHENG_PMGR_CLIENT_CPUFREQ, badReqs, 2u, 0, cmds, 8u, &n) == QcomPmgrErrNotFound);
+    st.rpmh[r_sh0].bound = 1u;
 
     /* Multi-BCM VCD batch commit grouping (MC0 + ACV share VCD 0) */
     QcomPmgrBcmVoteReq reqs[3] = {
@@ -360,13 +384,29 @@ static int test_rpmh_vcd_vrm_and_guards(void)
     CHECK((cmds[0].val & (1u << 30)) == 0u);  /* MC0 (VCD 0, not last) */
     CHECK((cmds[1].val & (1u << 30)) != 0u);  /* ACV (VCD 0, last) */
     CHECK((cmds[2].val & (1u << 30)) != 0u);  /* SH0 (VCD 1, last) */
+    {
+        const int batchIdx[3] = {r_mc0, r_acv, r_sh0};
+        qcom_pmgr_commit_hw_batch(&st, batchIdx, 3u);
+    }
+    CHECK(qcom_pmgr_bcm_batch_update(&st, SHENG_PMGR_CLIENT_CPUFREQ, reqs, 3u, 0, cmds, 8u, &n) == QcomPmgrOk);
+    CHECK(n == 0u); /* committed -> deduplicated */
 
-    /* MDSS_CORE_GDSC hw_on=1 must SKIP mmcx.lvl and MM0 cleanly (no failure) */
-    st.gdsc[SM8550_PMGR_GDSC_MDSS_CORE].hw_probed = 1u;
-    st.gdsc[SM8550_PMGR_GDSC_MDSS_CORE].hw_on = 1u;
+    /* P1-5: Unprobed MDSS_CORE_GDSC (hw_probed=0) MUST fail closed and skip mmcx.lvl / MM0 */
+    st.gdsc[SM8550_PMGR_GDSC_MDSS_CORE].hw_probed = 0u;
+    st.gdsc[SM8550_PMGR_GDSC_MDSS_CORE].hw_on = 0u;
     QcomPmgrTcsPlan plan;
     CHECK(qcom_pmgr_build_sleep_tcs(&st, QCOM_PMGR_MODE_S3, 16u, &plan) == QcomPmgrOk);
     CHECK(st.gdsc_guard_skips == 2u);
+    for (unsigned i = 0u; i < plan.sleep_count; ++i) {
+        CHECK(plan.sleep_addr[i] != st.rpmh[r_mmcx].address);
+        CHECK(plan.sleep_addr[i] != st.rpmh[r_mm0].address);
+    }
+
+    /* MDSS_CORE_GDSC hw_probed=1, hw_on=1 must also SKIP mmcx.lvl and MM0 cleanly */
+    st.gdsc[SM8550_PMGR_GDSC_MDSS_CORE].hw_probed = 1u;
+    st.gdsc[SM8550_PMGR_GDSC_MDSS_CORE].hw_on = 1u;
+    CHECK(qcom_pmgr_build_sleep_tcs(&st, QCOM_PMGR_MODE_S3, 16u, &plan) == QcomPmgrOk);
+    CHECK(st.gdsc_guard_skips == 4u);
     for (unsigned i = 0u; i < plan.sleep_count; ++i) {
         CHECK(plan.sleep_addr[i] != st.rpmh[r_mmcx].address);
         CHECK(plan.sleep_addr[i] != st.rpmh[r_mm0].address);
@@ -398,6 +438,11 @@ static int test_rpmh_vcd_vrm_and_guards(void)
         }
     }
     CHECK(saw_ldo9_sleep == 1 && saw_ldo9_wake == 1);
+
+    /* P1-5: Unbound mxc.lvl MUST refuse DDR BCM drop with QcomPmgrErrCoupledRail */
+    st.rpmh[r_mxc].bound = 0u;
+    CHECK(qcom_pmgr_build_sleep_tcs(&st, QCOM_PMGR_MODE_S3, 16u, &plan) == QcomPmgrErrCoupledRail);
+    st.rpmh[r_mxc].bound = 1u;
 
     /* Coupled-rail guard: blocking mxc.lvl while DDR BCM drops must return QcomPmgrErrCoupledRail */
     QcomPmgrRpmhCmd tmpCmd[1];

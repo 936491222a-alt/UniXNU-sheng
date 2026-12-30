@@ -378,9 +378,14 @@ int qcom_pmgr_rpmh_find(const QcomPmgrState *st, const char *name)
 uint32_t qcom_pmgr_kbps_to_bcm_vote(const QcomPmgrRpmhRes *r, uint64_t kbps, uint32_t buswidth)
 {
     if (kbps == 0u) return 0u;
-    if (!r || !r->bcm_unit || !r->bcm_width || !buswidth) return 0x400u;
-    const uint64_t scaled = (kbps * (uint64_t)r->bcm_width + (uint64_t)(buswidth - 1u)) / (uint64_t)buswidth;
-    const uint64_t x = (scaled * 1000ull + (uint64_t)r->bcm_unit - 1ull) / (uint64_t)r->bcm_unit;
+    if (!r || !r->bcm_unit) return 0x400u;
+    uint64_t scaled = kbps;
+    if (buswidth > 0u) {
+        if (!r->bcm_width) return 0x400u;
+        scaled = (kbps * (uint64_t)r->bcm_width + (uint64_t)(buswidth - 1u)) / (uint64_t)buswidth;
+    }
+    const uint64_t num = (r->bcm_unit >= 100000u) ? (scaled * 1000ull) : scaled;
+    const uint64_t x = (num + (uint64_t)r->bcm_unit - 1ull) / (uint64_t)r->bcm_unit;
     if (x < 1ull) return 1u;
     return x > 0x3fffull ? 0x3fffu : (uint32_t)x;
 }
@@ -462,6 +467,66 @@ int qcom_pmgr_rpmh_aggregate(const QcomPmgrState *st, int res_idx,
     return active;
 }
 
+int qcom_pmgr_snapshot_client_vote(const QcomPmgrState *st, int res_idx, uint32_t client_id,
+                                   QcomPmgrClientVote *out_prev)
+{
+    if (!out_prev) return QcomPmgrErrArg;
+    memset(out_prev, 0, sizeof *out_prev);
+    if (!st || res_idx < 0 || (uint32_t)res_idx >= st->rpmh_count) return QcomPmgrErrArg;
+    const QcomPmgrRpmhRes *r = &st->rpmh[res_idx];
+    for (unsigned i = 0u; i < QCOM_PMGR_RPMH_MAX_CLIENTS; ++i) {
+        if (r->votes[i].active && r->votes[i].client_id == (uint8_t)client_id) {
+            *out_prev = r->votes[i];
+            return QcomPmgrOk;
+        }
+    }
+    return QcomPmgrOk;
+}
+
+void qcom_pmgr_restore_client_vote(QcomPmgrState *st, int res_idx, uint32_t client_id,
+                                   const QcomPmgrClientVote *prev)
+{
+    if (!st || res_idx < 0 || (uint32_t)res_idx >= st->rpmh_count) return;
+    QcomPmgrRpmhRes *r = &st->rpmh[res_idx];
+    if (!prev || !prev->active) {
+        (void)set_client_vote(r, client_id, 0u, 0u, 0u, 0, 0);
+    } else {
+        (void)set_client_vote(r, client_id, prev->val_x, prev->val_y,
+                              prev->mode, 1, prev->allow_sleep_drop);
+    }
+}
+
+void qcom_pmgr_commit_hw(QcomPmgrState *st, int res_idx)
+{
+    if (!st || res_idx < 0 || (uint32_t)res_idx >= st->rpmh_count) return;
+    QcomPmgrRpmhRes *r = &st->rpmh[res_idx];
+    if (!r->bound) return;
+    uint32_t ax = 0u, ay = 0u;
+    uint8_t amode = 0u;
+    const int active = qcom_pmgr_rpmh_aggregate(st, res_idx, &ax, &ay, &amode, NULL);
+    r->hw_valid = 1u;
+    if (r->kind == QCOM_PMGR_RPMH_VRM) {
+        if (active) {
+            r->hw_x = ax;
+            r->hw_mode = amode;
+        }
+        r->hw_y = ay;
+    } else if (r->kind == QCOM_PMGR_RPMH_ARC) {
+        r->hw_x = ax;
+    } else {
+        r->hw_x = ax;
+        r->hw_y = ay;
+    }
+}
+
+void qcom_pmgr_commit_hw_batch(QcomPmgrState *st, const int *res_indices, unsigned count)
+{
+    if (!st || !res_indices) return;
+    for (unsigned i = 0u; i < count; ++i) {
+        qcom_pmgr_commit_hw(st, res_indices[i]);
+    }
+}
+
 int qcom_pmgr_arc_update(QcomPmgrState *st, int res_idx, uint32_t client_id,
                          uint32_t level_idx, int allow_sleep_drop, int force,
                          QcomPmgrRpmhCmd *out_cmds, unsigned max_cmds, unsigned *out_count)
@@ -480,8 +545,6 @@ int qcom_pmgr_arc_update(QcomPmgrState *st, int res_idx, uint32_t client_id,
     out_cmds[0].addr = r->address;
     out_cmds[0].val = ax;
     if (out_count) *out_count = 1u;
-    r->hw_valid = 1u;
-    r->hw_x = ax;
     return QcomPmgrOk;
 }
 
@@ -520,10 +583,6 @@ int qcom_pmgr_vrm_update(QcomPmgrState *st, int res_idx, uint32_t client_id,
         n++;
     }
     if (out_count) *out_count = n;
-    r->hw_valid = 1u;
-    r->hw_x = active ? ax : r->hw_x;
-    r->hw_y = ay;
-    r->hw_mode = active ? amode : r->hw_mode;
     return QcomPmgrOk;
 }
 
@@ -550,7 +609,7 @@ int qcom_pmgr_bcm_batch_update(QcomPmgrState *st, uint32_t client_id,
         const int idx = reqs[i].res_idx;
         if (idx < 0 || (uint32_t)idx >= st->rpmh_count) return QcomPmgrErrArg;
         QcomPmgrRpmhRes *r = &st->rpmh[idx];
-        if (r->kind != QCOM_PMGR_RPMH_BCM || !r->bound) continue;
+        if (r->kind != QCOM_PMGR_RPMH_BCM || !r->bound) return QcomPmgrErrNotFound;
         const int enable = (reqs[i].val_x != 0u || reqs[i].val_y != 0u) ? 1 : 0;
         const int rc = set_client_vote(r, client_id, reqs[i].val_x, reqs[i].val_y, 0u, enable, reqs[i].allow_sleep_drop);
         if (rc != QcomPmgrOk) return rc;
@@ -563,9 +622,6 @@ int qcom_pmgr_bcm_batch_update(QcomPmgrState *st, uint32_t client_id,
         items[count].ay = ay;
         items[count].vcd = r->vcd;
         count++;
-        r->hw_valid = 1u;
-        r->hw_x = ax;
-        r->hw_y = ay;
     }
 
     for (unsigned i = 1u; i < count; ++i) {
@@ -624,10 +680,16 @@ int qcom_pmgr_build_sleep_tcs(QcomPmgrState *st, QcomPmgrMode mode, unsigned ncp
     int has_coupled_dst_drop = 0;
     int need_coupled_dst = 0;
 
+    if (!st->cmd_db_bound_count) {
+        st->sleep_synth_refused++;
+        st->last_synth_rc = QcomPmgrErrNotFound;
+        return QcomPmgrErrNotFound;
+    }
+
     for (uint32_t i = 0u; i < st->rpmh_count; ++i) {
         const QcomPmgrRpmhRes *r = &st->rpmh[i];
-        if (!r->bound || !r->address) continue;
         if (r->flags & QCOM_PMGR_RPMH_F_COUPLED_DST) need_coupled_dst = 1;
+        if (!r->bound || !r->address) continue;
 
         uint32_t ax = 0u, ay = 0u;
         int all_allow = 1;
@@ -645,7 +707,7 @@ int qcom_pmgr_build_sleep_tcs(QcomPmgrState *st, QcomPmgrMode mode, unsigned ncp
 
         if (r->guard_gdsc >= 0) {
             const int gidx = gdsc_index(st, (uint32_t)r->guard_gdsc);
-            if (gidx >= 0 && st->gdsc[gidx].hw_probed && st->gdsc[gidx].hw_on) {
+            if (gidx < 0 || !st->gdsc[gidx].hw_probed || st->gdsc[gidx].hw_on) {
                 st->gdsc_guard_skips++;
                 continue;
             }
