@@ -119,20 +119,53 @@ jobs:
               exit 1
             fi
           done
+          validate_ref() {
+            local name="$1"
+            local val="$2"
+            [ -z "$val" ] && return 0
+            if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]] || \
+               ! [[ "$val" =~ ^[A-Za-z0-9._/-]+$ ]] || \
+               [[ "$val" == -* || "$val" == /* || "$val" == */ || "$val" == *//* || "$val" == *..* ]]; then
+              echo "Invalid ref for $name: $val" >&2
+              exit 1
+            fi
+          }
           resolve_ref() {
             local repo="$1"
             local override="$2"
             local pinned="$3"
+            local sha=""
             if [ -n "$override" ]; then
-              echo "$override"
+              if [[ "$override" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "$override"
+                return
+              fi
+              if [[ "$override" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+                printf '%s\n' "$override" | tr '[:upper:]' '[:lower:]'
+                return
+              fi
+              sha=$(git ls-remote "https://github.com/$repo.git" "refs/heads/$override" "refs/tags/$override^{}" "refs/tags/$override" 2>/dev/null | \
+                awk -v ref="$override" '
+                  $2 == "refs/heads/" ref { h=$1 }
+                  $2 == "refs/tags/" ref "^{}" { pt=$1 }
+                  $2 == "refs/tags/" ref { lt=$1 }
+                  END { if (h != "") print h; else if (pt != "") print pt; else if (lt != "") print lt }
+                ')
+              if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "Failed to resolve ref '$override' in $repo to a 40-hex commit SHA" >&2
+                exit 1
+              fi
+              echo "$sha"
               return
             fi
-            if [ "$REF_TYPE" = "branch" ] && [ -n "$REF_NAME" ] && [ "$REF_NAME" != "main" ] && \
-               git ls-remote --exit-code --heads "https://github.com/$repo.git" "$REF_NAME" >/dev/null 2>&1; then
-              echo "$REF_NAME"
-            else
-              echo "$pinned"
+            if [ "$REF_TYPE" = "branch" ] && [ -n "$REF_NAME" ] && [ "$REF_NAME" != "main" ]; then
+              sha=$(git ls-remote --heads "https://github.com/$repo.git" "refs/heads/$REF_NAME" 2>/dev/null | awk 'NR==1{print $1}')
+              if [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "$sha"
+                return
+              fi
             fi
+            echo "$pinned"
           }
           CORE_REPO="${INPUT_CORE_REPO:-UniXNU/UniXNU}"
           case "$CORE_REPO" in
@@ -142,9 +175,19 @@ jobs:
               exit 1
               ;;
           esac
+          validate_ref "core_ref" "$INPUT_CORE_REF"
+          validate_ref "nativemetal_ref" "$INPUT_NATIVEMETAL_REF"
+          validate_ref "github.ref_name" "$REF_NAME"
           CORE_REF=$(resolve_ref "$CORE_REPO" "$INPUT_CORE_REF" "$PIN_UNIXNU")
           NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "$INPUT_NATIVEMETAL_REF" "$PIN_NATIVEMETAL")
           UEFI_REF="$PIN_UEFI"
+          for var in CORE_REF NATIVEMETAL_REF UEFI_REF; do
+            val="${!var:-}"
+            if ! [[ "$val" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Resolved $var is not an immutable 40-hex SHA: $val" >&2
+              exit 1
+            fi
+          done
           echo "Resolved companion refs (ref=${REF_TYPE}:${REF_NAME}):"
           echo "  UniXNU:      $CORE_REF ($CORE_REPO)"
           echo "  NativeMetal: $NATIVEMETAL_REF"
