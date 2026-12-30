@@ -100,6 +100,8 @@ bool gQmpReqPending, gQmpHandling;
 uint32_t gQmpReqSeq, gQmpReqPendingSeq, gQmpDoneSeq;
 int gQmpReqRc;
 uint32_t gVotedLcx, gVotedLmx;
+bool gHandedOver, gHandedOverLcxReleased, gHandedOverLmxReleased;
+uint32_t gHandoverAttempts;
 QcomGlink gGlink;
 bool gGlinkStarted;
 QcomRscLayout gLayout;
@@ -419,10 +421,6 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
 
 // ---- events ----
 uint32_t gSlave;
-bool gHandedOver;
-bool gHandedOverLcxReleased;
-bool gHandedOverLmxReleased;
-uint32_t gHandoverAttempts;
 void serviceSmp2p() {
     uint32_t value = 0, changed = 0;
     bool ring = false;
@@ -441,6 +439,9 @@ void serviceSmp2p() {
         gHandoverAttempts++;
         if (vote(0, 0) == 0) {
             gHandedOver = true;  // the DSP holds its own votes now
+        } else if (gHandoverAttempts >= 8u) {
+            IOLog("adsp: handover rail release failed after %u attempts (lcx=%d lmx=%d)\n",
+                  gHandoverAttempts, gHandedOverLcxReleased ? 1 : 0, gHandedOverLmxReleased ? 1 : 0);
         }
     }
 }
@@ -749,7 +750,10 @@ void adspThread(void *, wait_result_t) {
     for (;;) {
         bool pending = false;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
-        service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
+        const bool handoverPending = (gSlave & kHandover) && !gHandedOver && gHandoverAttempts < 8u;
+        service(waitEvents((pending || handoverPending) ? 1000 : 3600u * 1000u) |
+                (pending ? kEvSend : 0) |
+                (handoverPending ? kEvSmp2p : 0));
     }
 }
 }  // namespace
