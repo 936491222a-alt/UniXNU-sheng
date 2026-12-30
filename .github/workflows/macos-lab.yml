@@ -274,9 +274,19 @@ jobs:
             python3 ../device/scripts/prepare-macos-install.py --reuse-policies
           fi
 
+      - name: Pre-extract firmware and fingerprint TAs
+        working-directory: device
+        run: |
+          python3 scripts/download-sheng-firmware.py
+          python3 scripts/extract-sheng-firmware.py --delete-archive
+          ls -lh .cache/firmware/qcom/sm8550/sheng/
+          shasum -a 256 .cache/firmware/qcom/sm8550/sheng/*
+
       - name: Build images
         id: build-images
         working-directory: device
+        env:
+          UNIXNU_REQUIRE_FINGERPRINT_TA: "1"
         run: |
           scripts/package.sh \
             --os macos-27 \
@@ -315,6 +325,8 @@ jobs:
             cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
             zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
           fi
+          find "$WORK_DIR" -maxdepth 4 -name 'report.json' -print -exec cat {} + || true
+          shasum -a 256 artifacts/* | tee artifacts/SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v4
         with:
