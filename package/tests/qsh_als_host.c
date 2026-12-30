@@ -199,32 +199,6 @@ static size_t build_suid_event_pb(uint8_t *out, size_t cap, const char *dt, QshS
     return w.pos;
 }
 
-static size_t build_cct_event_pb(uint8_t *out, size_t cap, QshSuid src, uint32_t kelvin_bits)
-{
-    uint8_t inner[64];
-    uint8_t fp[4];
-    qshpb_writer iw;
-    qshpb_writer_init(&iw, inner, sizeof inner);
-    wr32(fp, kelvin_bits);
-    qshpb_put_bytes(&iw, 1u, fp, sizeof fp);
-    qshpb_put_uint64(&iw, 2u, 3u);
-    CHECK(iw.err == QSHPB_OK);
-
-    qshpb_writer w;
-    size_t m1 = 0, m2 = 0;
-    qshpb_writer_init(&w, out, cap);
-    qshpb_submsg_begin(&w, 1u, &m1);
-    qshpb_put_fixed64(&w, 1u, src.low);
-    qshpb_put_fixed64(&w, 2u, src.high);
-    qshpb_submsg_end(&w, m1);
-    qshpb_submsg_begin(&w, 2u, &m2);
-    qshpb_put_fixed32(&w, 1u, QSH_MSGID_STD_SENSOR_EVENT);
-    qshpb_put_bytes(&w, 3u, inner, iw.pos);
-    qshpb_submsg_end(&w, m2);
-    CHECK(w.err == QSHPB_OK);
-    return w.pos;
-}
-
 static size_t build_als_event_pb(uint8_t *out, size_t cap, QshSuid src, uint32_t lux_bits, int packed)
 {
     uint8_t inner[32];
