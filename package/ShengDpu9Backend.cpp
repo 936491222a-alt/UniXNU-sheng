@@ -766,10 +766,8 @@ static void pccUnlock() {
 }
 #endif
 
-uint32_t gPccSeq = 0u;
+uint64_t gPccSeq = 0u;
 bool gPccPending = false;
-bool gPccAppliedValid = false;
-uint32_t gAppliedPccSeq = 0u;
 sm8550_dpu9::PccRegs gStagedPcc{};
 sm8550_dpu9::AffineMatrix gLocAffine[kMaxMatrixLocs]{};
 uint32_t gLocMask = 0u;
@@ -886,12 +884,7 @@ static uint32_t applyPendingPcc() {
         pccUnlock();
         return 0u;
     }
-    if (gPccAppliedValid && gPccSeq == gAppliedPccSeq) {
-        gPccPending = false;
-        pccUnlock();
-        return 0u;
-    }
-    const uint32_t snapSeq = gPccSeq;
+    const uint64_t snapSeq = gPccSeq;
     const sm8550_dpu9::PccRegs regs = gStagedPcc;
     const uint32_t mask = static_cast<uint32_t>(
         __atomic_load_n(&native_dpu9_pcc_mask, __ATOMIC_RELAXED));
@@ -917,8 +910,6 @@ static uint32_t applyPendingPcc() {
     syncPccDiag(mask);
 
     if (pccLock()) {
-        gAppliedPccSeq = snapSeq;
-        gPccAppliedValid = true;
         if (gPccSeq == snapSeq) gPccPending = false;
         pccUnlock();
     }
@@ -927,7 +918,6 @@ static uint32_t applyPendingPcc() {
 
 static void markPccForRestart() {
     if (!pccLock()) return;
-    gPccAppliedValid = false;
     gPccPending = true;
     pccUnlock();
 }
