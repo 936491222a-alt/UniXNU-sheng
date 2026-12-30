@@ -452,7 +452,18 @@ int main() {
         pmk_error = 0;
         kcipher = 4u; memcpy(kbuf + 8, &kcipher, 4);
         assert(cipher_key_set(krq) == 0 && pmk_calls == 2);
-        gExternalEap = false; gAuthUpper = 0; physical.state = NW_STA_IDLE;
+        // Async connect failure must clear gExternalEap and gAuthUpper so kAuthType does not stay stale.
+        gExternalEap = true; gAuthUpper = 0x04u; gKeyed = true; gJoinPending = true; physical.state = NW_STA_IDLE;
+        on_connect_done(NW_RES_TIMEOUT);
+        assert(!gExternalEap && gAuthUpper == 0 && !gKeyed && gAssocResult == kAssocTimeout);
+        memset(auth_out, 0, sizeof auth_out);
+        assert(auth(arq) == 0 && auth_out[2] == 0u);
+        // Power off must clear enterprise auth state even when gKeepJoin suppresses disconnect_user().
+        gExternalEap = true; gAuthUpper = 0x04u; gKeyed = true; gKeepJoin = true;
+        uint32_t pwr_off[6]{};
+        apple80211req prq = {sizeof pwr_off, reinterpret_cast<user_addr_t>(pwr_off)};
+        assert(power(prq) == 0 && !gPower && !gExternalEap && gAuthUpper == 0 && !gKeyed);
+        gKeepJoin = false; gPower = true; gLinkSuppressed = false; physical.state = NW_STA_IDLE;
     }
     puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save, 802.1X enterprise and Apple80211 status IOCTLs");
 }
