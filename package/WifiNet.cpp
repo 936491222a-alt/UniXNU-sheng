@@ -787,27 +787,35 @@ int copy_association(const apple80211req &rq, assoc_parameters &out, uint32_t *a
   return error;
 }
 enum class BssSecurity { Unknown, Open, Enterprise8021x, ProtectedNon8021x };
-BssSecurity classify_bss_security(const uint8_t *ssid, size_t ssid_len, const uint8_t *bssid) {
+struct BssSecurityInfo {
+  BssSecurity kind;
+  bool hasSae;
+};
+BssSecurityInfo classify_bss_security(const uint8_t *ssid, size_t ssid_len, const uint8_t *bssid) {
   nw_bss_info b;
-  bool seenOpen = false, seenProtected = false;
+  bool seenOpen = false, seenProtected = false, seenMalformed = false, seenSae = false;
   for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i) {
     if (nw_wifi_bss_get(i, &b)) continue;
     if (sheng_wifi_held_stale(b.age_ms)) continue;
     if (b.ssid_len != ssid_len || memcmp(b.ssid, ssid, ssid_len) != 0) continue;
     if (bssid && memcmp(b.bssid, bssid, 6) != 0) continue;
+    const bool truncatedAtCap = b.ie_len >= sizeof b.ie;
     const unsigned ie_len = b.ie_len <= sizeof b.ie ? b.ie_len : static_cast<unsigned>(sizeof b.ie);
     bool hasRsnOrWpa = false;
-    for (unsigned o = 0; o + 2 <= ie_len && o + 2 + b.ie[o + 1] <= ie_len; o += 2 + b.ie[o + 1]) {
+    bool malformedIe = truncatedAtCap;
+    unsigned o = 0;
+    for (; o + 2 <= ie_len && o + 2 + b.ie[o + 1] <= ie_len; o += 2 + b.ie[o + 1]) {
       const uint8_t eid = b.ie[o], elen = b.ie[o + 1];
       if (eid == 0xdd && elen >= 4 && b.ie[o + 2] == 0x00 && b.ie[o + 3] == 0x50 &&
           b.ie[o + 4] == 0xf2 && b.ie[o + 5] == 0x01) {
         hasRsnOrWpa = true;
         continue;
       }
-      if (eid != 0x30 || elen < 10) continue;
+      if (eid != 0x30) continue;
+      hasRsnOrWpa = true;
+      if (elen < 10) continue;
       const uint8_t *rsn = b.ie + o + 2;
       if (rsn[0] != 0x01 || rsn[1] != 0x00) continue;   // RSN version 1 only
-      hasRsnOrWpa = true;
       unsigned pos = 2 + 4;   // version(2) + group cipher(4)
       if (pos + 2 > elen) continue;
       const unsigned pcnt = rsn[pos] | (static_cast<unsigned>(rsn[pos + 1]) << 8);
@@ -819,16 +827,21 @@ BssSecurity classify_bss_security(const uint8_t *ssid, size_t ssid_len, const ui
       pos += 2;
       if (acnt > (elen - pos) / 4) continue;
       for (unsigned k = 0; k < acnt; ++k, pos += 4) {
-        if (rsn[pos] == 0x00 && rsn[pos + 1] == 0x0f && rsn[pos + 2] == 0xac &&
-            (rsn[pos + 3] == 1 || rsn[pos + 3] == 5)) return BssSecurity::Enterprise8021x;
+        if (rsn[pos] == 0x00 && rsn[pos + 1] == 0x0f && rsn[pos + 2] == 0xac) {
+          if (rsn[pos + 3] == 1 || rsn[pos + 3] == 5) return { BssSecurity::Enterprise8021x, false };
+          if (rsn[pos + 3] == 8 || rsn[pos + 3] == 9 || rsn[pos + 3] == 24) seenSae = true;
+        }
       }
     }
+    if (o != ie_len) malformedIe = true;
     if (hasRsnOrWpa || (b.caps & 0x0010u) != 0) seenProtected = true;
+    else if (malformedIe) seenMalformed = true;
     else seenOpen = true;
   }
-  if (seenProtected) return BssSecurity::ProtectedNon8021x;
-  if (seenOpen) return BssSecurity::Open;
-  return BssSecurity::Unknown;
+  if (seenProtected) return { BssSecurity::ProtectedNon8021x, seenSae };
+  if (seenMalformed) return { BssSecurity::Unknown, false };
+  if (seenOpen) return { BssSecurity::Open, false };
+  return { BssSecurity::Unknown, false };
 }
 int wifi_pmk_errno(int result) {
   switch (result) {
@@ -839,6 +852,54 @@ int wifi_pmk_errno(int result) {
     case -12: return ENOMEM;
     default: return EIO;
   }
+}
+int wifi_connect_errno(int result) {
+  switch (result) {
+    case 0: return 0;
+    case -16: return EBUSY;
+    case -100: return ENETDOWN;
+    case -95: return EOPNOTSUPP;
+    case -22: return EINVAL;
+    default: return EINVAL;
+  }
+}
+int handle_cipher_key(const apple80211req &rq, bool hasClientGen, uint64_t clientGen) {
+  if (!rq.req_data || rq.req_len < 16 || rq.req_len > 256) return EINVAL;
+  uint8_t kbuf[256]; memset(kbuf, 0, sizeof kbuf);
+  if (copy_in(rq, kbuf, rq.req_len)) { zero_secret(kbuf, sizeof kbuf); return EFAULT; }
+  uint32_t klen = 0, kcipher = 0;
+  memcpy(&klen, kbuf + 4, 4); memcpy(&kcipher, kbuf + 8, 4);
+  int rc = 0;
+  if (kcipher == 7 || kcipher == 9) {
+    if (klen == 0) {
+      log(6, "wifi-net: kCipherKey PMK clear cipher %u", kcipher);
+    } else if ((klen != 32 && klen != 64) || klen > rq.req_len - 16) {
+      log(6, "wifi-net: kCipherKey PMK invalid len %u (req_len %u)", klen, rq.req_len);
+      rc = EINVAL;
+    } else {
+      StateLockGuard guard(gLock);
+      if (hasClientGen && clientGen != __atomic_load_n(&gDisconnectGen, __ATOMIC_ACQUIRE)) {
+        log(6, "wifi-net: kCipherKey PMK rejected (stale client generation)");
+        rc = ENOTCONN;
+      } else if (!load_auth_state().externalEap) {
+        log(6, "wifi-net: kCipherKey PMK rejected without active external EAP session");
+        rc = ENOTCONN;
+      } else if (!&nw_wifi_set_pmk) {
+        log(6, "wifi-net: kCipherKey PMK cipher %u len %u -> ENOTSUP", kcipher, klen);
+        rc = EOPNOTSUPP;
+      } else {
+        // RFC 5247 / IEEE 802.11i: 32-byte PMK directly, or first 32 bytes of 64-byte MSK.
+        int r = nw_wifi_set_pmk(kbuf + 16, 32);
+        if (!r) sheng_wifi_wake();
+        else rc = wifi_pmk_errno(r);
+        log(6, "wifi-net: kCipherKey PMK cipher %u len %u -> %d", kcipher, klen, r);
+      }
+    }
+  } else {
+    log(6, "wifi-net: kCipherKey ignored cipher %u len %u", kcipher, klen);
+  }
+  zero_secret(kbuf, sizeof kbuf);
+  return rc;
 }
 unsigned gResultsShown;
 // The regulatory country as the access points announce it (802.11d: the Country element, id 7, of the strongest network that has one),
@@ -923,12 +984,23 @@ int apple80211(bool set, apple80211req &rq) {
                               (psMode == 1u || psMode == 2u || sheng_power_read_mode() == SHENG_PM_LOW_POWER) &&
                               gLastPsScanMs != 0u && now >= gLastPsScanMs && (now - gLastPsScanMs) < 60000u;
       if (psThrottle || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
-        if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
+        thread_call_t cachedCall = __atomic_load_n(&gCachedScan, __ATOMIC_ACQUIRE);
+        if (!cachedCall) {
+          thread_call_t created = thread_call_allocate(cached_scan_done, nullptr);
+          if (!created) return ENOMEM;
+          thread_call_t expected = nullptr;
+          if (__atomic_compare_exchange_n(&gCachedScan, &expected, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            cachedCall = created;
+          } else {
+            thread_call_free(created);
+            cachedCall = expected;
+          }
+        }
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
-        gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+        __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE); gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(cachedCall, at); return 0; }
       // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)
-      const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
-      gScanning = 1; gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
+      const bool merged = __atomic_exchange_n(&gScanning, 1u, __ATOMIC_ACQ_REL) != 0;
+      gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
       if (!merged) {
         gScanPending.count = frequencies;
         if (frequencies) memcpy(gScanPending.mhz, mhz, frequencies * sizeof(uint32_t));
@@ -959,25 +1031,40 @@ int apple80211(bool set, apple80211req &rq) {
       const bool hasKey = a.key_length != 0 && a.key_length <= 64;
       // Classify security explicitly before touching link state: Open, Personal (PSK/SAE),
       // Enterprise (802.1X), or invalid. Never downgrade a protected or unknown auth request
-      // without credentials to an open network join.
+      // without credentials to an open network join, and never accept incompatible SAE+PMK.
       static constexpr uint32_t kAuthOpen = 0x01u;
       static constexpr uint32_t kAuthEnterpriseMask = 0x02u | 0x04u | 0x08u | 0x40u | 0x80u | 0x800u | 0x4000u | 0x8000u;
+      static constexpr uint32_t kAuthPersonalPskMask = 0x10u | 0x20u | 0x100u | 0x1000u;
+      static constexpr uint32_t kAuthPersonalSaeMask = 0x200u | 0x400u | 0x2000u;
+      static constexpr uint32_t kAuthPersonalMask = kAuthPersonalPskMask | kAuthPersonalSaeMask;
       const bool explicitOpen = (authUpper == kAuthOpen);
       const bool explicitEnterprise = authUpper != 0 && (authUpper & kAuthEnterpriseMask) != 0 && (authUpper & ~kAuthEnterpriseMask) == 0;
       bool isEnterprise = false;
       if (hasKey) {
-        if (explicitOpen || (authUpper != 0 && (authUpper & kAuthEnterpriseMask) != 0)) {
+        if (authUpper != 0 && ((authUpper & kAuthPersonalMask) == 0 || (authUpper & ~kAuthPersonalMask) != 0)) {
           log(4, "wifi-net: rejecting keyed join with incompatible auth_upper 0x%x", authUpper);
           return EINVAL;
+        }
+        const bool saeOnly = (authUpper & kAuthPersonalSaeMask) != 0 && (authUpper & kAuthPersonalPskMask) == 0;
+        if (saeOnly) {
+          if (a.key_cipher == 6) {
+            log(4, "wifi-net: rejecting SAE-only join with pre-derived PSK PMK (cipher 6)");
+            return EINVAL;
+          }
+          const BssSecurityInfo sec = classify_bss_security(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr);
+          if (sec.kind != BssSecurity::Unknown && !sec.hasSae) {
+            log(4, "wifi-net: rejecting SAE-only join for non-SAE BSS");
+            return EINVAL;
+          }
         }
       } else if (explicitOpen) {
         isEnterprise = false;
       } else if (explicitEnterprise) {
         isEnterprise = true;
       } else if (authUpper == 0) {
-        const BssSecurity sec = classify_bss_security(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr);
-        if (sec == BssSecurity::Enterprise8021x) isEnterprise = true;
-        else if (sec == BssSecurity::Open) isEnterprise = false;
+        const BssSecurityInfo sec = classify_bss_security(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr);
+        if (sec.kind == BssSecurity::Enterprise8021x) isEnterprise = true;
+        else if (sec.kind == BssSecurity::Open) isEnterprise = false;
         else {
           log(4, "wifi-net: rejecting keyless join with auth_upper=0 and non-open/unknown BSS security");
           return EINVAL;
@@ -986,30 +1073,32 @@ int apple80211(bool set, apple80211req &rq) {
         log(4, "wifi-net: rejecting keyless join with non-open auth_upper 0x%x", authUpper);
         return EINVAL;
       }
-      if (!__atomic_load_n(&gPower, __ATOMIC_ACQUIRE)) return ENETDOWN;
-      // Consult the physical snapshot too: a just-requested disconnect may not
-      // have drained yet, even though getters already report the link as down.
-      nw_wifi_status current; nw_wifi_status_get(&current);
-      if (current.state >= NW_STA_AUTH) {
-        // A matching name does not authenticate the supplied credential.
-        // Each explicit request must obtain its own authorization result.
-        log(6, "wifi-net: switching network: draining state %u", current.state);
-        int drainErr = drain_disconnect(); if (drainErr) return drainErr;
-        if (!__atomic_load_n(&gPower, __ATOMIC_ACQUIRE)) return ENETDOWN;
-      } else if (nw_wifi_teardown_pending()) {
-        // A preceding kDisassociate or radio transition has not yet drained on the worker.
-        log(6, "wifi-net: waiting for pending teardown before join");
-        int drainErr = wait_teardown(); if (drainErr) return drainErr;
-        if (!__atomic_load_n(&gPower, __ATOMIC_ACQUIRE)) return ENETDOWN;
-      }
       char pass[65]; memset(pass, 0, sizeof pass); if (hasKey) memcpy(pass, a.key, a.key_length);
       // cipher 6: the daemon already derived the pairwise master key (32 bytes); the module takes it as 64 hex digits
       unsigned keyLength = a.key_length;
       if (hasKey && a.key_cipher == 6 && a.key_length == 32) { static const char hex[] = "0123456789abcdef"; for (int i = 0; i < 32; i++) { pass[2 * i] = hex[a.key[i] >> 4]; pass[2 * i + 1] = hex[a.key[i] & 15]; } keyLength = 64; }
-      int r = 0;
-      {
+      int r = -16; // -EBUSY if concurrent teardown/join keeps racing
+      for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        if (!__atomic_load_n(&gPower, __ATOMIC_ACQUIRE)) { zero_secret(pass, sizeof pass); return ENETDOWN; }
+        // Consult the physical snapshot too: a just-requested disconnect may not
+        // have drained yet, even though getters already report the link as down.
+        nw_wifi_status current; nw_wifi_status_get(&current);
+        if (current.state >= NW_STA_AUTH) {
+          // A matching name does not authenticate the supplied credential.
+          // Each explicit request must obtain its own authorization result.
+          log(6, "wifi-net: switching network: draining state %u", current.state);
+          int drainErr = drain_disconnect(); if (drainErr) { zero_secret(pass, sizeof pass); return drainErr; }
+          if (!__atomic_load_n(&gPower, __ATOMIC_ACQUIRE)) { zero_secret(pass, sizeof pass); return ENETDOWN; }
+        } else if (nw_wifi_teardown_pending()) {
+          // A preceding kDisassociate or radio transition has not yet drained on the worker.
+          log(6, "wifi-net: waiting for pending teardown before join");
+          int drainErr = wait_teardown(); if (drainErr) { zero_secret(pass, sizeof pass); return drainErr; }
+          if (!__atomic_load_n(&gPower, __ATOMIC_ACQUIRE)) { zero_secret(pass, sizeof pass); return ENETDOWN; }
+        }
         StateLockGuard guard(gLock);
         if (!__atomic_load_n(&gPower, __ATOMIC_ACQUIRE)) { zero_secret(pass, sizeof pass); return ENETDOWN; }
+        nw_wifi_status_get(&current);
+        if (current.state >= NW_STA_AUTH || nw_wifi_teardown_pending()) continue;
         __atomic_store_n(&gAssocResult, kAssocPending, __ATOMIC_RELEASE);
         __atomic_store_n(&gAssocModern, rq.req_len == sizeof(assoc_request27), __ATOMIC_RELEASE);
         __atomic_store_n(&gUserJoin, true, __ATOMIC_RELEASE);
@@ -1020,13 +1109,14 @@ int apple80211(bool set, apple80211req &rq) {
         store_auth_state({ effectiveAuthUpper, isEnterprise, hasKey || isEnterprise });
         __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
         r = isEnterprise
-            ? (&nw_wifi_connect_enterprise ? nw_wifi_connect_enterprise(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr) : -EOPNOTSUPP)
+            ? (&nw_wifi_connect_enterprise ? nw_wifi_connect_enterprise(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr) : -95)
             : nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, hasKey ? pass : nullptr, hasKey ? keyLength : 0);
         if (!r) sheng_wifi_wake();
         else { __atomic_store_n(&gAssocResult, kAssocFailed, __ATOMIC_RELEASE); clear_auth_state(); __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE); }
+        break;
       }
       zero_secret(pass, sizeof pass); zero_secret(&a, sizeof a);
-      return r ? EINVAL : 0; }
+      return r ? wifi_connect_errno(r) : 0; }
     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
     case kPowerSave: {
       // Safe driver-level power-save state (throttles joined background scans & trims idle DMA pool; never powers off PCIe0/WCN).
@@ -1048,36 +1138,7 @@ int apple80211(bool set, apple80211req &rq) {
     }
     case kScanCacheClear: memset(&gAir, 0, sizeof gAir); gLastPsScanMs = 0; return 0;
     case kCipherKey: {
-      if (!rq.req_data || rq.req_len < 16 || rq.req_len > 256) return EINVAL;
-      uint8_t kbuf[256]; memset(kbuf, 0, sizeof kbuf);
-      if (copy_in(rq, kbuf, rq.req_len)) { zero_secret(kbuf, sizeof kbuf); return EFAULT; }
-      uint32_t klen = 0, kcipher = 0;
-      memcpy(&klen, kbuf + 4, 4); memcpy(&kcipher, kbuf + 8, 4);
-      int rc = 0;
-      if (kcipher == 7 || kcipher == 9) {
-        if (klen == 0) {
-          log(6, "wifi-net: kCipherKey PMK clear cipher %u", kcipher);
-        } else if ((klen != 32 && klen != 64) || klen > rq.req_len - 16) {
-          log(6, "wifi-net: kCipherKey PMK invalid len %u (req_len %u)", klen, rq.req_len);
-          rc = EINVAL;
-        } else if (!load_auth_state().externalEap) {
-          log(6, "wifi-net: kCipherKey PMK rejected without active external EAP session");
-          rc = ENOTCONN;
-        } else if (!&nw_wifi_set_pmk) {
-          log(6, "wifi-net: kCipherKey PMK cipher %u len %u -> ENOTSUP", kcipher, klen);
-          rc = EOPNOTSUPP;
-        } else {
-          // RFC 5247 / IEEE 802.11i: 32-byte PMK directly, or first 32 bytes of 64-byte MSK.
-          int r = nw_wifi_set_pmk(kbuf + 16, 32);
-          if (!r) sheng_wifi_wake();
-          else rc = wifi_pmk_errno(r);
-          log(6, "wifi-net: kCipherKey PMK cipher %u len %u -> %d", kcipher, klen, r);
-        }
-      } else {
-        log(6, "wifi-net: kCipherKey ignored cipher %u len %u", kcipher, klen);
-      }
-      zero_secret(kbuf, sizeof kbuf);
-      return rc; }
+      return handle_cipher_key(rq, false, 0); }
     case kLocale: case kCountryCode: case kAuthType: return 0;
     case kAbortScan:
       __atomic_store_n(&gScanPending.active, 0u, __ATOMIC_RELEASE);
@@ -1252,6 +1313,14 @@ static bool gSleepRadioOff;
 static bool gSleepM3;
 extern "C" uint64_t sheng_wifi_disconnect_gen(void) {
   return __atomic_load_n(&gDisconnectGen, __ATOMIC_ACQUIRE);
+}
+extern "C" int sheng_wifi_cipher_key_for_gen(void *req, void *buffer, uint32_t capacity, uint64_t clientGen) {
+  if (!req || !buffer) return EINVAL;
+  apple80211req rq; memcpy(&rq, req, sizeof rq);
+  rq.req_kernel = 1; rq.req_data = reinterpret_cast<user_addr_t>(buffer);
+  if (rq.req_len > capacity) rq.req_len = capacity;
+  if (!rq.req_len) rq.req_data = 0;
+  return handle_cipher_key(rq, true, clientGen);
 }
 extern "C" void sheng_wifi_sleep_radio(int sleeping) {
   if (sleeping) {

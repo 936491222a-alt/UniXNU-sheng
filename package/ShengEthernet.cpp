@@ -51,6 +51,7 @@ extern "C" void sheng_ethernet_static_init(void) __asm__("__GLOBAL__sub_I_ShengE
 extern "C" volatile int sheng_ethernet_state = 0;
 extern "C" void sheng_wifi_awdl_radio_power(int on) __attribute__((weak_import));
 extern "C" uint64_t sheng_wifi_disconnect_gen(void) __attribute__((weak_import));
+extern "C" int sheng_wifi_cipher_key_for_gen(void *req, void *buffer, uint32_t capacity, uint64_t clientGen) __attribute__((weak_import));
 // The WiFi module's transmit function (consumes the frame; WifiNet.cpp), its Apple80211 request handler (an errno) and its link
 // state, once it attached.
 static int (*volatile gWifiOutput)(mbuf_t);
@@ -387,9 +388,9 @@ public:
                      reqType == SHENG_A80211_IOC_SCAN_REQ_MULTIPLE);
                 if (set && !administrator && !wlanAuthAllowed) result = kIOReturnNotPrivileged;
                 else if (sensitiveSet && sent < length) result = EINVAL;
-                else if (set && !administrator && reqType == SHENG_A80211_IOC_CIPHER_KEY &&
-                         &sheng_wifi_disconnect_gen && openDisconnectGen != sheng_wifi_disconnect_gen()) result = ENOTCONN;
-                else {
+                else if (set && !isAwdl && reqType == SHENG_A80211_IOC_CIPHER_KEY && &sheng_wifi_cipher_key_for_gen) {
+                    result = static_cast<IOReturn>(sheng_wifi_cipher_key_for_gen(input + kRequestAt, input + kDataAt, length, openDisconnectGen));
+                } else {
                     if (sent < length) memset(input + kDataAt + sent, 0, length - sent);   // what the caller did not send is zero
                     // When boot-arg awdl=1 is active, en0 advertises APPLE80211_CAP_AWDL (bit 32) and
                     // answers VIRTUAL_IF_CREATE/DELETE so wifip2pd discovers the pre-attached awdl0
@@ -440,7 +441,7 @@ public:
                 }
             }
         }
-        if (sensitiveSet) scrubBuffer(input, kInputSize);
+        scrubBuffer(input, kInputSize);
         IOFreeData(input, kInputSize);
         return result;
     }

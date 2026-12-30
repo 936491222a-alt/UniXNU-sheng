@@ -72,7 +72,7 @@ static uint64_t gAuthState;
 static uint64_t gDisconnectGen;
 static int ent_calls, pmk_calls, pmk_error;
 static uint8_t last_pmk[32];
-enum class MockBssMode { None, Open, Enterprise8021x, ProtectedPsk, StaleEnterprise8021x };
+enum class MockBssMode { None, Open, Enterprise8021x, ProtectedPsk, ProtectedSae, MalformedRsn, TruncatedIe, StaleEnterprise8021x };
 static MockBssMode mock_bss_mode = MockBssMode::None;
 static int nw_wifi_bss_get_mock(int i, nw_bss_info *out) {
     if (mock_bss_mode == MockBssMode::None || i != 0 || !out) return -1;
@@ -81,6 +81,18 @@ static int nw_wifi_bss_get_mock(int i, nw_bss_info *out) {
     memcpy(out->bssid, "\x02\x11\x22\x33\x44\x55", 6);
     if (mock_bss_mode == MockBssMode::Open) {
         out->caps = 0x0001; // ESS, no Privacy bit, no RSN/WPA IE
+        return 0;
+    }
+    if (mock_bss_mode == MockBssMode::MalformedRsn) {
+        out->caps = 0x0001; // Privacy bit clear, but truncated/malformed RSN IE present -> must NOT classify as Open!
+        static const uint8_t bad_rsn[] = { 0x30, 4, 0x02, 0x00, 0x00, 0x00 };
+        out->ie_len = sizeof bad_rsn; memcpy(out->ie, bad_rsn, sizeof bad_rsn);
+        return 0;
+    }
+    if (mock_bss_mode == MockBssMode::TruncatedIe) {
+        out->caps = 0x0001; // Privacy bit clear, but trailing IE length exceeds buffer -> must NOT classify as Open!
+        static const uint8_t trunc_ie[] = { 0x00, 4, 't', 'e', 's', 't', 0x30, 20, 0x01, 0x00 };
+        out->ie_len = sizeof trunc_ie; memcpy(out->ie, trunc_ie, sizeof trunc_ie);
         return 0;
     }
     out->caps = 0x0010;
@@ -99,6 +111,14 @@ static int nw_wifi_bss_get_mock(int i, nw_bss_info *out) {
             0x30, 18, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
             0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
             0x01, 0x00, 0x00, 0x0f, 0xac, 0x02
+        };
+        out->ie_len = sizeof rsn; memcpy(out->ie, rsn, sizeof rsn);
+    } else if (mock_bss_mode == MockBssMode::ProtectedSae) {
+        // Minimal RSN IE advertising WPA3-SAE AKM suite (00:0f:ac:08).
+        static const uint8_t rsn[] = {
+            0x30, 18, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x08
         };
         out->ie_len = sizeof rsn; memcpy(out->ie, rsn, sizeof rsn);
     }
@@ -135,9 +155,11 @@ static void sheng_wifi_wake() {}
 static unsigned gScanning, gScanCursor, gResultsShown, scan_calls;
 static int scan_error;
 static void *gCachedScan;
+using thread_call_t = void *;
 static constexpr int kMillisecondScale = 1;
 static void cached_scan_done(void *, void *) {}
 static void *thread_call_allocate(void (*)(void *, void *), void *) { return reinterpret_cast<void *>(1); }
+static void thread_call_free(void *) {}
 static void clock_interval_to_deadline(unsigned, int, uint64_t *value) { *value = 1; }
 static void thread_call_enter_delayed(void *, uint64_t) {}
 static int nw_wifi_bss_count_mock() { return mock_bss_count; }
@@ -472,20 +494,48 @@ int main() {
         assert(associate(psk_nokey) == EINVAL && calls == 0 && ent_calls == 0);
         mock_bss_count = 0; mock_bss_mode = MockBssMode::None;
 
-        // Keyed join with explicit Open (0x01) or Enterprise (0x02/0x04/0x08/0x40) MUST fail EINVAL.
-        for (uint32_t bad_keyed_auth : {0x01u, 0x02u, 0x04u, 0x08u, 0x40u}) {
+        // Keyed join with explicit Open (0x01), Enterprise (0x02/0x04/0x08/0x40), or unknown bits (0x80000) MUST fail EINVAL.
+        for (uint32_t bad_keyed_auth : {0x01u, 0x02u, 0x04u, 0x08u, 0x40u, 0x80000u}) {
             calls = 0; ent_calls = 0;
             apple80211req krq_bad = fixture(656, 32, 6);
             memcpy(reinterpret_cast<uint8_t *>(krq_bad.req_data) + 12, &bad_keyed_auth, 4);
             assert(associate(krq_bad) == EINVAL && calls == 0 && ent_calls == 0);
         }
-        // Keyed join with Personal WPA2-PSK (0x10) or WPA3-SAE (0x200) succeeds.
-        for (uint32_t ok_keyed_auth : {0x10u, 0x200u}) {
+        // Keyed join: WPA2-PSK (0x10) with cipher 6 PMK succeeds; SAE-only (0x200) MUST reject cipher 6 PMK,
+        // accept cipher 10 passphrase on SAE BSS, and reject PSK-only BSS downgrade.
+        {
             calls = 0; ent_calls = 0;
-            apple80211req krq_ok = fixture(656, 32, 6);
-            memcpy(reinterpret_cast<uint8_t *>(krq_ok.req_data) + 12, &ok_keyed_auth, 4);
-            assert(associate(krq_ok) == 0 && calls == 1 && ent_calls == 0 && !load_auth_state().externalEap);
+            uint32_t auth_psk = 0x10u;
+            apple80211req krq_psk = fixture(656, 32, 6);
+            memcpy(reinterpret_cast<uint8_t *>(krq_psk.req_data) + 12, &auth_psk, 4);
+            assert(associate(krq_psk) == 0 && calls == 1 && ent_calls == 0 && !load_auth_state().externalEap);
+
+            calls = 0; ent_calls = 0;
+            uint32_t auth_sae = 0x200u;
+            apple80211req krq_sae_pmk = fixture(656, 32, 6);
+            memcpy(reinterpret_cast<uint8_t *>(krq_sae_pmk.req_data) + 12, &auth_sae, 4);
+            assert(associate(krq_sae_pmk) == EINVAL && calls == 0);
+
+            // SAE-only with passphrase against PSK-only BSS must fail EINVAL.
+            calls = 0; mock_bss_count = 1; mock_bss_mode = MockBssMode::ProtectedPsk;
+            apple80211req krq_sae_pass = fixture(656, 12, 10);
+            memset(wire + 0x4c, 's', 12);
+            memcpy(reinterpret_cast<uint8_t *>(krq_sae_pass.req_data) + 12, &auth_sae, 4);
+            assert(associate(krq_sae_pass) == EINVAL && calls == 0);
+
+            // SAE-only with passphrase against SAE BSS succeeds.
+            mock_bss_mode = MockBssMode::ProtectedSae;
+            assert(associate(krq_sae_pass) == 0 && calls == 1 && !load_auth_state().externalEap);
+            mock_bss_count = 0; mock_bss_mode = MockBssMode::None;
         }
+
+        // Malformed RSN IE or truncated IE buffer with Privacy bit clear MUST NOT classify as Open (fail EINVAL).
+        for (MockBssMode bad_mode : {MockBssMode::MalformedRsn, MockBssMode::TruncatedIe}) {
+            calls = 0; ent_calls = 0; mock_bss_count = 1; mock_bss_mode = bad_mode;
+            apple80211req bad_ie_rq = fixture(656, 0, 0);
+            assert(associate(bad_ie_rq) == EINVAL && calls == 0 && ent_calls == 0);
+        }
+        mock_bss_count = 0; mock_bss_mode = MockBssMode::None;
 
         // Fresh Open BSS in scan cache allows keyless auth_upper=0 join as Open.
         calls = 0; ent_calls = 0; mock_bss_count = 1; mock_bss_mode = MockBssMode::Open;
@@ -575,7 +625,8 @@ int main() {
             memcpy(kbuf + 4, &bad_klen, 4);
             assert(cipher_key_set(krq) == EINVAL && pmk_calls == 2);
         }
-        // Disconnect generation increments on disconnect_user and on_link_lost (invalidating stale eapolclient UserClients).
+        // Disconnect generation increments on disconnect_user and on_link_lost (invalidating stale eapolclient UserClients),
+        // and handle_cipher_key() rejects stale clientGen atomically under gLock.
         {
             const uint64_t gen0 = gDisconnectGen;
             on_link_lost(23);
@@ -585,6 +636,12 @@ int main() {
             assert(gDisconnectGen == gen0 + 2 && !load_auth_state().externalEap);
             gLinkSuppressed = false;
             store_auth_state({0x04u, true, true});
+            klen = 32u; kcipher = 7u;
+            memcpy(kbuf + 4, &klen, 4); memcpy(kbuf + 8, &kcipher, 4);
+            assert(handle_cipher_key(krq, true, gen0) == ENOTCONN && pmk_calls == 2);
+            assert(handle_cipher_key(krq, true, gDisconnectGen) == 0 && pmk_calls == 3);
+            kcipher = 9u; memcpy(kbuf + 8, &kcipher, 4);
+            pmk_calls = 2; // restore baseline for subsequent errno-mapping assertions
         }
         klen = 32u; memcpy(kbuf + 4, &klen, 4);
         pmk_error = -22;   // Linux -EINVAL -> Darwin EINVAL
@@ -620,7 +677,7 @@ int main() {
     puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save, 802.1X enterprise and Apple80211 status IOCTLs");
 }
 '''
-unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + ps_helper + notifications + callbacks + power + power_get + scan + auth + ps_set + cipher_key_set + ps_get + vif_set + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
+unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + notifications + decoder + ps_helper + callbacks + power + power_get + scan + auth + ps_set + cipher_key_set + ps_get + vif_set + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
 (out / 'test.cpp').write_text(unit)
 subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
                 '-fsanitize=address,undefined', '-I', str(root / 'drivers/Ath12kWifi/include'), '-I', str(root / 'package'),
