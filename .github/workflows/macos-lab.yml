@@ -346,6 +346,34 @@ jobs:
           subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
           PY
 
+      - name: Build ShengTabletUI
+        env:
+          UNIXNU_PAGE_SIZE: ${{ inputs.page_size == '4k' && '4096' || '16384' }}
+        run: |
+          rm -rf artifacts/ShengTabletUI tablet-ui-out
+          mkdir -p artifacts/ShengTabletUI
+          if python3 device/scripts/build-tablet-ui.py tablet-ui-out && \
+             [ -x "tablet-ui-out/ShengTabletUI.app/Contents/MacOS/ShengTabletUI" ]; then
+            ditto tablet-ui-out/ShengTabletUI.app artifacts/ShengTabletUI/ShengTabletUI.app
+            [ -d "tablet-ui-out/bin" ] && ditto tablet-ui-out/bin artifacts/ShengTabletUI/bin
+            for f in README.md SHA256SUMS; do
+              [ -f "tablet-ui-out/$f" ] && cp -p "tablet-ui-out/$f" artifacts/ShengTabletUI/
+            done
+          else
+            echo "::warning::build-tablet-ui.py failed; staging fallback sources and build script"
+            ditto device/tools/tablet-ui artifacts/ShengTabletUI/tools-tablet-ui
+            cp -p device/scripts/build-tablet-ui.py artifacts/ShengTabletUI/
+            echo "ShengTabletUI Xcode/CLT build failed on runner; build locally on macOS with python3 build-tablet-ui.py" > artifacts/ShengTabletUI/BUILD_FAILED_FALLBACK.txt
+          fi
+          for f in install.sh uninstall.sh org.unixnu.sheng-tablet-ui.plist; do
+            if [ -f "tablet-ui-out/$f" ]; then
+              cp -p "tablet-ui-out/$f" artifacts/ShengTabletUI/
+            else
+              cp -p "device/tools/tablet-ui/packaging/$f" artifacts/ShengTabletUI/
+            fi
+          done
+          chmod 755 artifacts/ShengTabletUI/install.sh artifacts/ShengTabletUI/uninstall.sh
+
       - name: Stage device artifacts
         env:
           BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
