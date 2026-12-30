@@ -279,8 +279,22 @@ jobs:
         run: |
           python3 scripts/download-sheng-firmware.py
           python3 scripts/extract-sheng-firmware.py --delete-archive
-          ls -lh .cache/firmware/qcom/sm8550/sheng/
-          shasum -a 256 .cache/firmware/qcom/sm8550/sheng/*
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          manifest = json.loads(Path("firmware/fingerprint/manifest.json").read_text(encoding="utf-8"))
+          fw_dir = Path(".cache/firmware/qcom/sm8550/sheng")
+          for name, exp in sorted(manifest["files"].items()):
+              p = fw_dir / name
+              if not p.is_file():
+                  raise SystemExit(f"Missing extracted fingerprint TA: {p}")
+              data = p.read_bytes()
+              digest = hashlib.sha256(data).hexdigest()
+              allowed = [exp["sha256"]] + list(exp.get("alt_sha256", []))
+              if len(data) != exp["bytes"] or digest not in allowed:
+                  raise SystemExit(f"TA mismatch for {name}: len={len(data)} sha256={digest}")
+              print(f"Verified TA {name}: {len(data)} bytes sha256={digest}")
+          PY
 
       - name: Build images
         id: build-images
@@ -326,7 +340,24 @@ jobs:
             zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
           fi
           find "$WORK_DIR" -maxdepth 4 -name 'report.json' -print -exec cat {} + || true
-          shasum -a 256 artifacts/* | tee artifacts/SHA256SUMS.txt
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+          art = Path("artifacts")
+          files = sorted(p for p in art.iterdir() if p.is_file() and p.name != "SHA256SUMS.txt")
+          if not files:
+              raise SystemExit("No staged artifact files found in artifacts/")
+          lines = []
+          for p in files:
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              lines.append(f"{h.hexdigest()}  {p.name}")
+          text = "\n".join(lines) + "\n"
+          (art / "SHA256SUMS.txt").write_text(text, encoding="utf-8")
+          print(text, end="")
+          PY
 
       - uses: actions/upload-artifact@v4
         with:
