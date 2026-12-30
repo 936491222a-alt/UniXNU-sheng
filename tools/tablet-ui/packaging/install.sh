@@ -22,7 +22,9 @@ PLIST_DST="/Library/LaunchAgents/${LABEL}.plist"
 launchctl_is_missing() {
     rc=$1
     out=$2
-    [ "$rc" -eq 113 ] && return 0
+    if [ "$rc" -eq 113 ]; then
+        return 0
+    fi
     printf '%s\n' "$out" | /usr/bin/grep -qE 'Could not find service|Could not find domain'
 }
 
@@ -51,11 +53,14 @@ pkill_if_running() {
     /usr/bin/pgrep -x "$1" >/dev/null 2>&1 || pg_rc=$?
     if [ "$pg_rc" -eq 0 ]; then
         /usr/bin/pkill -x "$1"
-        [ -n "${2:-}" ] && sleep "$2"
+        if [ -n "${2:-}" ]; then
+            sleep "$2"
+        fi
     elif [ "$pg_rc" -ne 1 ]; then
         echo "pgrep -x $1 failed (rc=$pg_rc)" >&2
         return "$pg_rc"
     fi
+    return 0
 }
 
 echo "==> [1/5] Installing ${APP_NAME} to /Applications"
@@ -128,7 +133,9 @@ for u in $UID_LIST; do
             break
         fi
     done
-    [ -n "$uh" ] && /bin/rm -f "$uh/Library/LaunchAgents/$LABEL.plist"
+    if [ -n "$uh" ]; then
+        /bin/rm -f "$uh/Library/LaunchAgents/$LABEL.plist"
+    fi
     svc_out=$(/bin/launchctl print "gui/$u/$LABEL" 2>&1) && svc_rc=0 || svc_rc=$?
     if [ "$svc_rc" -eq 0 ]; then
         /bin/launchctl bootout "gui/$u/$LABEL"
@@ -137,11 +144,15 @@ for u in $UID_LIST; do
         exit "$svc_rc"
     fi
     dom_out=$(/bin/launchctl print "gui/$u" 2>&1) && dom_rc=0 || dom_rc=$?
-    if [ "$u" = "$ACTIVE_GUI_UID" ] || [ "$dom_rc" -eq 0 ]; then
+    if [ "$dom_rc" -eq 0 ]; then
         /bin/launchctl enable "gui/$u/$LABEL"
         /bin/launchctl bootstrap "gui/$u" "$PLIST_DST"
         /bin/launchctl enable "gui/$u/$LABEL"
     elif launchctl_is_missing "$dom_rc" "$dom_out"; then
+        if [ "$u" = "$ACTIVE_GUI_UID" ]; then
+            echo "$dom_out" >&2
+            exit "$dom_rc"
+        fi
         en_out=$(/bin/launchctl enable "gui/$u/$LABEL" 2>&1) && en_rc=0 || en_rc=$?
         if [ "$en_rc" -ne 0 ] && ! launchctl_is_missing "$en_rc" "$en_out"; then
             echo "$en_out" >&2

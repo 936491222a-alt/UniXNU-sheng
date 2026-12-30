@@ -12,7 +12,9 @@ STATUS=0
 launchctl_is_missing() {
     rc=$1
     out=$2
-    [ "$rc" -eq 113 ] && return 0
+    if [ "$rc" -eq 113 ]; then
+        return 0
+    fi
     printf '%s\n' "$out" | /usr/bin/grep -qE 'Could not find service|Could not find domain'
 }
 
