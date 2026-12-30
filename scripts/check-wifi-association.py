@@ -595,20 +595,30 @@ int main() {
             apple80211req bad3 = {sizeof huge, reinterpret_cast<user_addr_t>(huge)};
             assert(cipher_key_set(bad3) == EINVAL);
         }
-        // kCipherKey PMK handoff (cipher 7 / 9): 0B clear-key no-op, 32B PMK, 64B MSK, strict length & errno mapping.
+        // kCipherKey PMK handoff (cipher 7 / 9):
+        // - Unbound plain BSD ioctl (cipher_key_set -> hasClientGen=false) allows klen==0 clear-key and non-PMK ciphers,
+        //   but MUST reject non-zero PMK/MSK writes with EOPNOTSUPP so stale/unbound writers cannot poison an EAP session.
+        // - Session-bound UserClient path (handle_cipher_key(..., true, clientGen)) validates generation, length, and errno.
         uint8_t kbuf[148]{};
         uint32_t klen = 0u, kcipher = 7u;
         memcpy(kbuf + 4, &klen, 4); memcpy(kbuf + 8, &kcipher, 4);
         apple80211req krq = {sizeof kbuf, reinterpret_cast<user_addr_t>(kbuf)};
         pmk_error = 0;
         assert(cipher_key_set(krq) == 0 && pmk_calls == 0);   // klen==0 clear-key succeeds without invoking nw_wifi_set_pmk
+        assert(handle_cipher_key(krq, true, gDisconnectGen) == 0 && pmk_calls == 0);
         klen = 32u; memcpy(kbuf + 4, &klen, 4);
         for (uint8_t i = 0; i < 32; ++i) kbuf[16 + i] = static_cast<uint8_t>(0xa0u + i);
-        assert(cipher_key_set(krq) == 0 && pmk_calls == 1 && last_pmk[0] == 0xa0u && last_pmk[31] == 0xbfu);
+        // Plain BSD ioctl (no session binding) MUST reject non-zero PMK (cipher 7) and MSK (cipher 9) with EOPNOTSUPP.
+        assert(cipher_key_set(krq) == EOPNOTSUPP && pmk_calls == 0);
+        kcipher = 9u; klen = 64u; memcpy(kbuf + 4, &klen, 4); memcpy(kbuf + 8, &kcipher, 4);
+        assert(cipher_key_set(krq) == EOPNOTSUPP && pmk_calls == 0);
+        // Session-bound UserClient accepts valid 32B PMK (cipher 7).
+        kcipher = 7u; klen = 32u; memcpy(kbuf + 4, &klen, 4); memcpy(kbuf + 8, &kcipher, 4);
+        assert(handle_cipher_key(krq, true, gDisconnectGen) == 0 && pmk_calls == 1 && last_pmk[0] == 0xa0u && last_pmk[31] == 0xbfu);
         // Valid 32B PMK with truncated outer buffer (< 48B) MUST fail EINVAL.
         {
             apple80211req trunc32 = {40, reinterpret_cast<user_addr_t>(kbuf)};
-            assert(cipher_key_set(trunc32) == EINVAL && pmk_calls == 1);
+            assert(handle_cipher_key(trunc32, true, gDisconnectGen) == EINVAL && pmk_calls == 1);
         }
         // Valid 64B MSK (distinct halves) forwards exact first 32 bytes; truncated outer (< 80B) fails EINVAL.
         kcipher = 9u; klen = 64u;
@@ -616,14 +626,14 @@ int main() {
         for (uint8_t i = 0; i < 32; ++i) { kbuf[16 + i] = static_cast<uint8_t>(0x10u + i); kbuf[48 + i] = static_cast<uint8_t>(0xe0u + i); }
         {
             apple80211req trunc64 = {64, reinterpret_cast<user_addr_t>(kbuf)};
-            assert(cipher_key_set(trunc64) == EINVAL && pmk_calls == 1);
+            assert(handle_cipher_key(trunc64, true, gDisconnectGen) == EINVAL && pmk_calls == 1);
         }
         memset(last_pmk, 0, sizeof last_pmk);
-        assert(cipher_key_set(krq) == 0 && pmk_calls == 2 && last_pmk[0] == 0x10u && last_pmk[31] == 0x2fu);
+        assert(handle_cipher_key(krq, true, gDisconnectGen) == 0 && pmk_calls == 2 && last_pmk[0] == 0x10u && last_pmk[31] == 0x2fu);
         // Invalid PMK lengths (16, 33, 60, out-of-bounds) rejected with EINVAL.
         for (uint32_t bad_klen : {16u, 33u, 60u, 140u}) {
             memcpy(kbuf + 4, &bad_klen, 4);
-            assert(cipher_key_set(krq) == EINVAL && pmk_calls == 2);
+            assert(handle_cipher_key(krq, true, gDisconnectGen) == EINVAL && pmk_calls == 2);
         }
         // Disconnect generation increments on disconnect_user and on_link_lost (invalidating stale eapolclient UserClients),
         // and handle_cipher_key() rejects stale clientGen atomically under gLock.
@@ -639,24 +649,26 @@ int main() {
             klen = 32u; kcipher = 7u;
             memcpy(kbuf + 4, &klen, 4); memcpy(kbuf + 8, &kcipher, 4);
             assert(handle_cipher_key(krq, true, gen0) == ENOTCONN && pmk_calls == 2);
+            assert(cipher_key_set(krq) == EOPNOTSUPP && pmk_calls == 2);
             assert(handle_cipher_key(krq, true, gDisconnectGen) == 0 && pmk_calls == 3);
             kcipher = 9u; memcpy(kbuf + 8, &kcipher, 4);
             pmk_calls = 2; // restore baseline for subsequent errno-mapping assertions
         }
         klen = 32u; memcpy(kbuf + 4, &klen, 4);
         pmk_error = -22;   // Linux -EINVAL -> Darwin EINVAL
-        assert(cipher_key_set(krq) == EINVAL && pmk_calls == 3);
+        assert(handle_cipher_key(krq, true, gDisconnectGen) == EINVAL && pmk_calls == 3);
         pmk_error = -107;  // Linux -ENOTCONN -> Darwin ENOTCONN
-        assert(cipher_key_set(krq) == ENOTCONN && pmk_calls == 4);
+        assert(handle_cipher_key(krq, true, gDisconnectGen) == ENOTCONN && pmk_calls == 4);
         pmk_error = -95;   // Linux -EOPNOTSUPP -> Darwin EOPNOTSUPP
-        assert(cipher_key_set(krq) == EOPNOTSUPP && pmk_calls == 5);
+        assert(handle_cipher_key(krq, true, gDisconnectGen) == EOPNOTSUPP && pmk_calls == 5);
         pmk_error = 0;
         // PMK rejected with ENOTCONN when no external EAP session is active.
         clear_auth_state();
-        assert(cipher_key_set(krq) == ENOTCONN && pmk_calls == 5);
+        assert(handle_cipher_key(krq, true, gDisconnectGen) == ENOTCONN && pmk_calls == 5);
         store_auth_state({0x04u, true, true});
         kcipher = 4u; memcpy(kbuf + 8, &kcipher, 4);
         assert(cipher_key_set(krq) == 0 && pmk_calls == 5);
+        assert(handle_cipher_key(krq, true, gDisconnectGen) == 0 && pmk_calls == 5);
         // Sync enterprise connect failure must clear auth state.
         connect_error = -EIO;
         assert(associate(erq) == EINVAL && !load_auth_state().externalEap && load_auth_state().authUpper == 0 && !load_auth_state().keyed);

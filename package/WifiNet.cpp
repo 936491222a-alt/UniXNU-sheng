@@ -873,12 +873,17 @@ int handle_cipher_key(const apple80211req &rq, bool hasClientGen, uint64_t clien
   if (kcipher == 7 || kcipher == 9) {
     if (klen == 0) {
       log(6, "wifi-net: kCipherKey PMK clear cipher %u", kcipher);
+    } else if (!hasClientGen) {
+      // Non-zero PMK/MSK installation must come through the session-bound UserClient
+      // (sheng_wifi_cipher_key_for_gen) so stale writers cannot poison a new session.
+      log(6, "wifi-net: kCipherKey PMK rejected without session binding (cipher %u len %u)", kcipher, klen);
+      rc = EOPNOTSUPP;
     } else if ((klen != 32 && klen != 64) || klen > rq.req_len - 16) {
       log(6, "wifi-net: kCipherKey PMK invalid len %u (req_len %u)", klen, rq.req_len);
       rc = EINVAL;
     } else {
       StateLockGuard guard(gLock);
-      if (hasClientGen && clientGen != __atomic_load_n(&gDisconnectGen, __ATOMIC_ACQUIRE)) {
+      if (clientGen != __atomic_load_n(&gDisconnectGen, __ATOMIC_ACQUIRE)) {
         log(6, "wifi-net: kCipherKey PMK rejected (stale client generation)");
         rc = ENOTCONN;
       } else if (!load_auth_state().externalEap) {

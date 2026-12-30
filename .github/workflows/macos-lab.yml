@@ -359,14 +359,17 @@ jobs:
             EXPECTED_BOOTS="boot-${TARGET_RAM}.img"
           fi
           for b in $EXPECTED_BOOTS; do
-            [ -f "$WORK_DIR/boot/$b" ] || { echo "Missing expected boot image: $WORK_DIR/boot/$b" >&2; exit 1; }
+            [ -s "$WORK_DIR/boot/$b" ] || { echo "Missing or empty expected boot image: $WORK_DIR/boot/$b" >&2; exit 1; }
             cp "$WORK_DIR/boot/$b" artifacts/
           done
-          cp "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" artifacts/
-          [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" artifacts/
+          for req in "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json"; do
+            [ -s "$req" ] || { echo "Missing or empty expected artifact: $req" >&2; exit 1; }
+            cp "$req" artifacts/
+          done
+          [ -s "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" artifacts/
           if [ "$BUILD_ROOT_STORAGE" = true ]; then
-            [ -f "$WORK_DIR/userdata/userdata-root.img" ] || { echo "Missing expected userdata-root.img" >&2; exit 1; }
-            [ -f "$WORK_DIR/userdata/userdata-root.json" ] || { echo "Missing expected userdata-root.json" >&2; exit 1; }
+            [ -s "$WORK_DIR/userdata/userdata-root.img" ] || { echo "Missing or empty expected userdata-root.img" >&2; exit 1; }
+            [ -s "$WORK_DIR/userdata/userdata-root.json" ] || { echo "Missing or empty expected userdata-root.json" >&2; exit 1; }
             cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
             zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
           fi
