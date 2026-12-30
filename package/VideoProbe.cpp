@@ -232,8 +232,16 @@ bool vote()
         native_video_stats[14] = (mmcxOk ? 1 : 0) | (mxcOk ? 2 : 0) | (mm1Ok ? 4 : 0);
         ok = mxcOk && mmcxOk && mm1Ok;
         if (!ok) {
-            if (mmcxOk) (void)qcom_pmgr_arc_vote("mmcx.lvl", 1u /* SHENG_PMGR_CLIENT_VIDEO */, 0u, 1);
-            if (mxcOk)  (void)qcom_pmgr_arc_vote("mxc.lvl",  1u /* SHENG_PMGR_CLIENT_VIDEO */, 0u, 1);
+            if (mmcxOk) {
+                int rb = qcom_pmgr_arc_vote("mmcx.lvl", 1u /* SHENG_PMGR_CLIENT_VIDEO */, 0u, 1);
+                if (rb != 0) rb = qcom_pmgr_arc_vote("mmcx.lvl", 1u /* SHENG_PMGR_CLIENT_VIDEO */, 0u, 1);
+                if (rb != 0) IOLog("video: mmcx.lvl rollback failed (%d)\n", rb);
+            }
+            if (mxcOk) {
+                int rb = qcom_pmgr_arc_vote("mxc.lvl", 1u /* SHENG_PMGR_CLIENT_VIDEO */, 0u, 1);
+                if (rb != 0) rb = qcom_pmgr_arc_vote("mxc.lvl", 1u /* SHENG_PMGR_CLIENT_VIDEO */, 0u, 1);
+                if (rb != 0) IOLog("video: mxc.lvl rollback failed (%d)\n", rb);
+            }
         }
     }
     v.voted = ok;

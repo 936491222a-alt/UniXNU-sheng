@@ -35,6 +35,8 @@ typedef struct {
     unsigned log_count;
     uint32_t delay_total_us;
     uint32_t delay_at_log_idx;
+    int      fail_read32;
+    int      skip_gdsc_sync;
 } MockHw;
 
 static MockReg *mock_slot(MockHw *hw, uint32_t dom, uint32_t off, int create)
@@ -72,7 +74,11 @@ static uint32_t mock_get(MockHw *hw, uint32_t dom, uint32_t off)
 
 static int mock_read32(void *ctx, uint32_t dom, uint32_t off, uint32_t *out)
 {
-    *out = mock_get((MockHw *)ctx, dom, off);
+    MockHw *hw = (MockHw *)ctx;
+    if (hw->fail_read32) {
+        return -5;
+    }
+    *out = mock_get(hw, dom, off);
     return 0;
 }
 
@@ -116,7 +122,9 @@ static int mock_write32(void *ctx, uint32_t dom, uint32_t off, uint32_t val)
         hw->log[hw->log_count].val = val;
         hw->log_count++;
     }
-    sync_gdsc_hw(hw, sm8550_pmgr_soc_desc(), dom, off, val);
+    if (!hw->skip_gdsc_sync) {
+        sync_gdsc_hw(hw, sm8550_pmgr_soc_desc(), dom, off, val);
+    }
     return 0;
 }
 
@@ -254,6 +262,29 @@ static int test_boot_and_gdsc(void)
     CHECK(qcom_pmgr_gdsc_get(&st, &io, SM8550_PMGR_GDSC_USB30_PRIM) == QcomPmgrOk);
     CHECK(qcom_pmgr_gdsc_put(&st, &io, SM8550_PMGR_GDSC_USB30_PRIM, 1) == QcomPmgrErrRetOnProtected);
     CHECK(qcom_pmgr_gdsc_put(&st, &io, SM8550_PMGR_GDSC_PCIE_0, 0) == QcomPmgrOk);
+
+    /* P1-02: Failed GDSC probe MUST clear stale hw_probed/hw_on */
+    const QcomPmgrGdscDesc *mdss = &sm8550_pmgr_soc_desc()->gdscs[SM8550_PMGR_GDSC_MDSS_CORE];
+    mock_set(&hw, mdss->domain, mdss->gdscr, 0u);
+    CHECK(qcom_pmgr_gdsc_probe(&st, &io, SM8550_PMGR_GDSC_MDSS_CORE) == QcomPmgrOk);
+    CHECK(st.gdsc[SM8550_PMGR_GDSC_MDSS_CORE].hw_probed == 1u &&
+          st.gdsc[SM8550_PMGR_GDSC_MDSS_CORE].hw_on == 0u);
+    hw.fail_read32 = 1;
+    CHECK(qcom_pmgr_gdsc_probe(&st, &io, SM8550_PMGR_GDSC_MDSS_CORE) != QcomPmgrOk);
+    CHECK(st.gdsc[SM8550_PMGR_GDSC_MDSS_CORE].hw_probed == 0u &&
+          st.gdsc[SM8550_PMGR_GDSC_MDSS_CORE].hw_on == 0u);
+    hw.fail_read32 = 0;
+
+    /* P2-02: GDSC enable timeout restores original collapse bit and keeps refcount 0 */
+    mock_set(&hw, SM8550_PMGR_DOM_GCC, 0x6b004u,
+             QCOM_PMGR_GDSC_SW_COLLAPSE | QCOM_PMGR_GDSC_RETAIN_FF_ENABLE);
+    mock_set(&hw, SM8550_PMGR_DOM_GCC, 0x6b008u, 0u);
+    hw.skip_gdsc_sync = 1;
+    CHECK(qcom_pmgr_gdsc_get(&st, &io, SM8550_PMGR_GDSC_PCIE_0) == QcomPmgrErrTimeout);
+    CHECK(st.gdsc[SM8550_PMGR_GDSC_PCIE_0].refcount == 0u);
+    CHECK(mock_get(&hw, SM8550_PMGR_DOM_GCC, 0x6b004u) ==
+          (QCOM_PMGR_GDSC_SW_COLLAPSE | QCOM_PMGR_GDSC_RETAIN_FF_ENABLE));
+    hw.skip_gdsc_sync = 0;
     return 0;
 }
 
@@ -356,9 +387,14 @@ static int test_rpmh_vcd_vrm_and_guards(void)
     qcom_pmgr_commit_hw(&st, r_ldo15);
     CHECK(st.rpmh[r_ldo15].hw_valid == 1u && st.rpmh[r_ldo15].hw_y == 1u);
 
-    /* Shared VRM refcount (ldob15 across WIFI + AUDIO) after commit */
+    /* P1-01: Invalidating committed HW forces re-emit even for identical aggregate */
+    qcom_pmgr_invalidate_hw(&st, r_ldo15);
+    CHECK(st.rpmh[r_ldo15].hw_valid == 0u);
+
+    /* Shared VRM refcount (ldob15 across WIFI + AUDIO) after invalidation / commit */
     CHECK(qcom_pmgr_vrm_update(&st, r_ldo15, SHENG_PMGR_CLIENT_WIFI, 1800u, 7u, 1, 0, 0, cmds, 3u, &n) == QcomPmgrOk);
-    CHECK(n == 0u); /* already on at same mV/mode */
+    CHECK(n == 3u); /* re-emitted after hw_valid invalidation */
+    qcom_pmgr_commit_hw(&st, r_ldo15);
     CHECK(qcom_pmgr_vrm_update(&st, r_ldo15, SHENG_PMGR_CLIENT_WIFI, 1800u, 7u, 0, 0, 0, cmds, 3u, &n) == QcomPmgrOk);
     CHECK(n == 0u); /* AUDIO still holds ldob15 */
 
@@ -367,10 +403,12 @@ static int test_rpmh_vcd_vrm_and_guards(void)
     CHECK(n == 3u);
     qcom_pmgr_commit_hw(&st, r_ldo9);
 
-    /* P1-3: Batch update refuses unbound BCM instead of skipping silently */
+    /* P1-3 & P2-01: Batch update refuses unbound BCM atomically without mutating MC0 */
     st.rpmh[r_sh0].bound = 0u;
     QcomPmgrBcmVoteReq badReqs[2] = {{r_mc0, 8191u, 8191u, 1}, {r_sh0, 8191u, 8191u, 1}};
     CHECK(qcom_pmgr_bcm_batch_update(&st, SHENG_PMGR_CLIENT_CPUFREQ, badReqs, 2u, 0, cmds, 8u, &n) == QcomPmgrErrNotFound);
+    CHECK(st.rpmh[r_mc0].votes[SHENG_PMGR_CLIENT_CPUFREQ].active == 0u &&
+          st.rpmh[r_mc0].votes[SHENG_PMGR_CLIENT_CPUFREQ].x == 0u);
     st.rpmh[r_sh0].bound = 1u;
 
     /* Multi-BCM VCD batch commit grouping (MC0 + ACV share VCD 0) */
@@ -484,6 +522,24 @@ static int test_rpmh_vcd_vrm_and_guards(void)
         }
     }
     CHECK(qup_tcs >= 3 && qup_tcs <= 4);
+
+    /* P1-05: Missing/invalid wake level table or zero wake_floor on mxc.lvl fails closed */
+    {
+        uint8_t db_bad[4096];
+        memcpy(db_bad, db, sizeof db_bad);
+        const uint16_t zero_len = 0u;
+        memcpy(db_bad + 144u + 24u * 1u + 20u, &zero_len, 2); /* mxc.lvl len = 0 */
+        QcomPmgrState badSt;
+        qcom_pmgr_init(&badSt, soc, board);
+        CHECK(qcom_pmgr_bind_cmd_db(&badSt, db_bad, sizeof db_bad) == QcomPmgrOk);
+        CHECK(badSt.rpmh[r_mxc].bound == 0u);
+        CHECK(qcom_pmgr_build_sleep_tcs(&badSt, QCOM_PMGR_MODE_S3, 16u, &plan) == QcomPmgrErrCoupledRail);
+
+        qcom_pmgr_init(&badSt, soc, board);
+        CHECK(qcom_pmgr_bind_cmd_db(&badSt, db, sizeof db) == QcomPmgrOk);
+        badSt.rpmh[r_mxc].wake_floor_x = 0u;
+        CHECK(qcom_pmgr_build_sleep_tcs(&badSt, QCOM_PMGR_MODE_S3, 16u, &plan) == QcomPmgrErrCoupledRail);
+    }
 
     /* Audit formatter smoke test */
     char buf[4096];

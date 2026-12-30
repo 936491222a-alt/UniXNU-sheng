@@ -46,6 +46,7 @@ struct PmgrRuntime {
     bool     initialized;
     bool     sleepPrepared;
     bool     sleepTcsProgrammed;
+    bool     sleepTcsDirty;
     bool     aossMolReleased;
     int32_t  aossMolRc;
     bool     bootArcsSynced;
@@ -314,9 +315,42 @@ int programSleepTcsLocked(bool clearOnly, QcomPmgrMode mode) {
     }
     dsb();
     gPmgr.sleepTcsProgrammed = true;
+    gPmgr.sleepTcsDirty = false;
     gPmgr.sleepProgs++;
     gPmgr.lastSleepCmds = plan.sleep_count;
     gPmgr.lastWakeCmds  = plan.wake_count;
+    return 0;
+}
+
+int clearSleepTcsWithRetryLocked() {
+    int rc = 0;
+    for (unsigned attempt = 0u; attempt < 5u; ++attempt) {
+        rc = programSleepTcsLocked(true, QCOM_PMGR_MODE_OFF);
+        if (rc == 0) {
+            gPmgr.sleepTcsDirty = false;
+            gPmgr.sleepTcsProgrammed = false;
+            return 0;
+        }
+        if (rc != -EBUSY) break;
+        IOSleep(2);
+    }
+    gPmgr.sleepTcsDirty = true;
+    return rc;
+}
+
+int ensureCleanBeforeActiveLocked() {
+    if (gPmgr.sleepPrepared) {
+        if (gPmgr.sleepTcsDirty && clearSleepTcsWithRetryLocked() == 0) {
+            gPmgr.sleepPrepared = false;
+            return 0;
+        }
+        gPmgr.sleepFrozenRejects++;
+        return -EBUSY;
+    }
+    if (gPmgr.sleepTcsDirty && clearSleepTcsWithRetryLocked() != 0) {
+        gPmgr.sleepFrozenRejects++;
+        return -EBUSY;
+    }
     return 0;
 }
 
@@ -402,7 +436,7 @@ extern "C" int qcom_pmgr_arc_vote_idx(const char *name, uint32_t client_id, uint
     if (!l) return QcomPmgrErrIo;
     IOLockLock(l);
     ensureInitLocked();
-    if (gPmgr.sleepPrepared) { gPmgr.sleepFrozenRejects++; IOLockUnlock(l); return -EBUSY; }
+    if (ensureCleanBeforeActiveLocked() != 0) { IOLockUnlock(l); return -EBUSY; }
     const int idx = qcom_pmgr_rpmh_find(&gPmgr.state, name);
     if (idx < 0 || !gPmgr.state.rpmh[idx].bound) { IOLockUnlock(l); return QcomPmgrErrNotFound; }
     QcomPmgrClientVote prev{};
@@ -412,8 +446,12 @@ extern "C" int qcom_pmgr_arc_vote_idx(const char *name, uint32_t client_id, uint
     int rc = qcom_pmgr_arc_update(&gPmgr.state, idx, client_id, level_idx, allow_sleep_drop, 0, cmd, 1u, &n);
     if (rc == QcomPmgrOk && n > 0u) {
         rc = execActiveRscLocked(cmd, n);
-        if (rc == QcomPmgrOk) qcom_pmgr_commit_hw(&gPmgr.state, idx);
-        else qcom_pmgr_restore_client_vote(&gPmgr.state, idx, client_id, &prev);
+        if (rc == QcomPmgrOk) {
+            qcom_pmgr_commit_hw(&gPmgr.state, idx);
+        } else {
+            qcom_pmgr_restore_client_vote(&gPmgr.state, idx, client_id, &prev);
+            qcom_pmgr_invalidate_hw(&gPmgr.state, idx);
+        }
     } else if (rc != QcomPmgrOk) {
         qcom_pmgr_restore_client_vote(&gPmgr.state, idx, client_id, &prev);
     }
@@ -427,7 +465,7 @@ extern "C" int qcom_pmgr_arc_vote(const char *name, uint32_t client_id, uint32_t
     if (!l) return QcomPmgrErrIo;
     IOLockLock(l);
     ensureInitLocked();
-    if (gPmgr.sleepPrepared) { gPmgr.sleepFrozenRejects++; IOLockUnlock(l); return -EBUSY; }
+    if (ensureCleanBeforeActiveLocked() != 0) { IOLockUnlock(l); return -EBUSY; }
     if (!gPmgr.cmdDb) { IOLockUnlock(l); return QcomPmgrErrIo; }
     QcomRpmhResource res{};
     uint32_t levelIdx = 0u;
@@ -445,8 +483,12 @@ extern "C" int qcom_pmgr_arc_vote(const char *name, uint32_t client_id, uint32_t
     int rc = qcom_pmgr_arc_update(&gPmgr.state, idx, client_id, levelIdx, allow_sleep_drop, 0, cmd, 1u, &n);
     if (rc == QcomPmgrOk && n > 0u) {
         rc = execActiveRscLocked(cmd, n);
-        if (rc == QcomPmgrOk) qcom_pmgr_commit_hw(&gPmgr.state, idx);
-        else qcom_pmgr_restore_client_vote(&gPmgr.state, idx, client_id, &prev);
+        if (rc == QcomPmgrOk) {
+            qcom_pmgr_commit_hw(&gPmgr.state, idx);
+        } else {
+            qcom_pmgr_restore_client_vote(&gPmgr.state, idx, client_id, &prev);
+            qcom_pmgr_invalidate_hw(&gPmgr.state, idx);
+        }
     } else if (rc != QcomPmgrOk) {
         qcom_pmgr_restore_client_vote(&gPmgr.state, idx, client_id, &prev);
     }
@@ -461,7 +503,7 @@ extern "C" int qcom_pmgr_vrm_vote(const char *name, uint32_t client_id, uint32_t
     if (!l) return QcomPmgrErrIo;
     IOLockLock(l);
     ensureInitLocked();
-    if (gPmgr.sleepPrepared) { gPmgr.sleepFrozenRejects++; IOLockUnlock(l); return -EBUSY; }
+    if (ensureCleanBeforeActiveLocked() != 0) { IOLockUnlock(l); return -EBUSY; }
     const int idx = qcom_pmgr_rpmh_find(&gPmgr.state, name);
     if (idx < 0 || !gPmgr.state.rpmh[idx].bound) { IOLockUnlock(l); return QcomPmgrErrNotFound; }
     QcomPmgrClientVote prev{};
@@ -471,8 +513,12 @@ extern "C" int qcom_pmgr_vrm_vote(const char *name, uint32_t client_id, uint32_t
     int rc = qcom_pmgr_vrm_update(&gPmgr.state, idx, client_id, mv, mode, enable, allow_sleep_drop, 0, cmds, 3u, &n);
     if (rc == QcomPmgrOk && n > 0u) {
         rc = execActiveRscLocked(cmds, n);
-        if (rc == QcomPmgrOk) qcom_pmgr_commit_hw(&gPmgr.state, idx);
-        else qcom_pmgr_restore_client_vote(&gPmgr.state, idx, client_id, &prev);
+        if (rc == QcomPmgrOk) {
+            qcom_pmgr_commit_hw(&gPmgr.state, idx);
+        } else {
+            qcom_pmgr_restore_client_vote(&gPmgr.state, idx, client_id, &prev);
+            qcom_pmgr_invalidate_hw(&gPmgr.state, idx);
+        }
     } else if (rc != QcomPmgrOk) {
         qcom_pmgr_restore_client_vote(&gPmgr.state, idx, client_id, &prev);
     }
@@ -486,7 +532,7 @@ extern "C" int qcom_pmgr_bcm_vote(const char *name, uint32_t client_id, uint32_t
     if (!l) return QcomPmgrErrIo;
     IOLockLock(l);
     ensureInitLocked();
-    if (gPmgr.sleepPrepared) { gPmgr.sleepFrozenRejects++; IOLockUnlock(l); return -EBUSY; }
+    if (ensureCleanBeforeActiveLocked() != 0) { IOLockUnlock(l); return -EBUSY; }
     const int idx = qcom_pmgr_rpmh_find(&gPmgr.state, name);
     if (idx < 0 || !gPmgr.state.rpmh[idx].bound) { IOLockUnlock(l); return QcomPmgrErrNotFound; }
     QcomPmgrClientVote prev{};
@@ -497,8 +543,12 @@ extern "C" int qcom_pmgr_bcm_vote(const char *name, uint32_t client_id, uint32_t
     int rc = qcom_pmgr_bcm_batch_update(&gPmgr.state, client_id, &req, 1u, 0, cmd, 1u, &n);
     if (rc == QcomPmgrOk && n > 0u) {
         rc = execActiveRscLocked(cmd, n);
-        if (rc == QcomPmgrOk) qcom_pmgr_commit_hw(&gPmgr.state, idx);
-        else qcom_pmgr_restore_client_vote(&gPmgr.state, idx, client_id, &prev);
+        if (rc == QcomPmgrOk) {
+            qcom_pmgr_commit_hw(&gPmgr.state, idx);
+        } else {
+            qcom_pmgr_restore_client_vote(&gPmgr.state, idx, client_id, &prev);
+            qcom_pmgr_invalidate_hw(&gPmgr.state, idx);
+        }
     } else if (rc != QcomPmgrOk) {
         qcom_pmgr_restore_client_vote(&gPmgr.state, idx, client_id, &prev);
     }
@@ -513,7 +563,7 @@ extern "C" int qcom_pmgr_bcm_vote_kbps(const char *name, uint32_t client_id, uin
     if (!l) return QcomPmgrErrIo;
     IOLockLock(l);
     ensureInitLocked();
-    if (gPmgr.sleepPrepared) { gPmgr.sleepFrozenRejects++; IOLockUnlock(l); return -EBUSY; }
+    if (ensureCleanBeforeActiveLocked() != 0) { IOLockUnlock(l); return -EBUSY; }
     const int idx = qcom_pmgr_rpmh_find(&gPmgr.state, name);
     if (idx < 0 || !gPmgr.state.rpmh[idx].bound) { IOLockUnlock(l); return QcomPmgrErrNotFound; }
     QcomPmgrClientVote prev{};
@@ -526,8 +576,12 @@ extern "C" int qcom_pmgr_bcm_vote_kbps(const char *name, uint32_t client_id, uin
     int rc = qcom_pmgr_bcm_batch_update(&gPmgr.state, client_id, &req, 1u, 0, cmd, 1u, &n);
     if (rc == QcomPmgrOk && n > 0u) {
         rc = execActiveRscLocked(cmd, n);
-        if (rc == QcomPmgrOk) qcom_pmgr_commit_hw(&gPmgr.state, idx);
-        else qcom_pmgr_restore_client_vote(&gPmgr.state, idx, client_id, &prev);
+        if (rc == QcomPmgrOk) {
+            qcom_pmgr_commit_hw(&gPmgr.state, idx);
+        } else {
+            qcom_pmgr_restore_client_vote(&gPmgr.state, idx, client_id, &prev);
+            qcom_pmgr_invalidate_hw(&gPmgr.state, idx);
+        }
     } else if (rc != QcomPmgrOk) {
         qcom_pmgr_restore_client_vote(&gPmgr.state, idx, client_id, &prev);
     }
@@ -544,7 +598,7 @@ extern "C" int qcom_pmgr_bcm_batch_kbps(uint32_t client_id, const char *const *n
     if (!l) return QcomPmgrErrIo;
     IOLockLock(l);
     ensureInitLocked();
-    if (gPmgr.sleepPrepared) { gPmgr.sleepFrozenRejects++; IOLockUnlock(l); return -EBUSY; }
+    if (ensureCleanBeforeActiveLocked() != 0) { IOLockUnlock(l); return -EBUSY; }
 
     QcomPmgrBcmVoteReq reqs[QCOM_PMGR_MAX_BATCH_CMDS];
     QcomPmgrClientVote prevs[QCOM_PMGR_MAX_BATCH_CMDS]{};
@@ -590,6 +644,7 @@ extern "C" int qcom_pmgr_bcm_batch_kbps(uint32_t client_id, const char *const *n
             for (unsigned i = 0u; i < count; ++i) {
                 qcom_pmgr_restore_client_vote(&gPmgr.state, resIndices[i], client_id, &prevs[i]);
             }
+            qcom_pmgr_invalidate_hw_batch(&gPmgr.state, resIndices, count);
         }
     } else if (rc != QcomPmgrOk) {
         for (unsigned i = 0u; i < count; ++i) {
@@ -608,7 +663,7 @@ extern "C" int qcom_pmgr_gdsc_get_by_id(uint32_t id) {
     if (!l) return QcomPmgrErrIo;
     IOLockLock(l);
     ensureInitLocked();
-    if (gPmgr.sleepPrepared) { gPmgr.sleepFrozenRejects++; IOLockUnlock(l); return -EBUSY; }
+    if (ensureCleanBeforeActiveLocked() != 0) { IOLockUnlock(l); return -EBUSY; }
     const int rc = qcom_pmgr_gdsc_get(&gPmgr.state, &kHwIo, id);
     IOLockUnlock(l);
     return rc;
@@ -619,7 +674,7 @@ extern "C" int qcom_pmgr_gdsc_put_by_id(uint32_t id, int for_suspend) {
     if (!l) return QcomPmgrErrIo;
     IOLockLock(l);
     ensureInitLocked();
-    if (gPmgr.sleepPrepared && !for_suspend) { gPmgr.sleepFrozenRejects++; IOLockUnlock(l); return -EBUSY; }
+    if (ensureCleanBeforeActiveLocked() != 0) { IOLockUnlock(l); return -EBUSY; }
     const int rc = qcom_pmgr_gdsc_put(&gPmgr.state, &kHwIo, id, for_suspend);
     IOLockUnlock(l);
     return rc;
@@ -632,13 +687,12 @@ extern "C" int qcom_pmgr_mode_control(int set, uint32_t value) {
     if (!l) return -2;
     IOLockLock(l);
     ensureInitLocked();
+    if (ensureCleanBeforeActiveLocked() != 0) { IOLockUnlock(l); return -EBUSY; }
     __atomic_store_n(&gPmgr.mode, value, __ATOMIC_RELEASE);
     int rc = 0;
-    if (value == QCOM_PMGR_MODE_OFF) {
+    if (value == QCOM_PMGR_MODE_OFF && (gPmgr.sleepTcsProgrammed || gPmgr.sleepTcsDirty)) {
         __atomic_store_n(&gPmgr.sleepArmed, 0u, __ATOMIC_RELEASE);
-        if (gPmgr.sleepTcsProgrammed) {
-            rc = programSleepTcsLocked(true, QCOM_PMGR_MODE_OFF);
-        }
+        rc = clearSleepTcsWithRetryLocked();
     }
     IOLockUnlock(l);
     return rc;
@@ -651,11 +705,20 @@ extern "C" int qcom_pmgr_sleep_prepare(int) {
     if (!l) return QcomPmgrErrIo;
     IOLockLock(l);
     ensureInitLocked();
+    if (gPmgr.sleepPrepared) {
+        IOLockUnlock(l);
+        return -EBUSY;
+    }
+    if (gPmgr.sleepTcsDirty && clearSleepTcsWithRetryLocked() != 0) {
+        __atomic_store_n(&gPmgr.sleepArmed, 0u, __ATOMIC_RELEASE);
+        gPmgr.sleepPrepared = true;
+        IOLockUnlock(l);
+        return -EBUSY;
+    }
     __atomic_store_n(&gPmgr.sleepArmed, 0u, __ATOMIC_RELEASE);
-    gPmgr.sleepPrepared = false;
     if (mode == QCOM_PMGR_MODE_OFF) {
         int rc = 0;
-        if (gPmgr.sleepTcsProgrammed) rc = programSleepTcsLocked(true, QCOM_PMGR_MODE_OFF);
+        if (gPmgr.sleepTcsProgrammed) rc = clearSleepTcsWithRetryLocked();
         IOLockUnlock(l);
         return rc;
     }
@@ -664,9 +727,11 @@ extern "C" int qcom_pmgr_sleep_prepare(int) {
     const int rc = programSleepTcsLocked(false, mode);
     if (rc != 0) {
         if (gPmgr.sleepTcsProgrammed) {
-            (void)programSleepTcsLocked(true, QCOM_PMGR_MODE_OFF);
+            if (clearSleepTcsWithRetryLocked() != 0) {
+                gPmgr.sleepPrepared = true;
+            }
+            gPmgr.lastSleepRc = rc;
         }
-        gPmgr.lastSleepRc = rc;
         IOLockUnlock(l);
         return rc;
     }
@@ -696,25 +761,31 @@ extern "C" void qcom_pmgr_platform_sleep_exit(void) {
 }
 
 // Thread context: called from ShengSleep WillNotSleep / HasPoweredOn.
-extern "C" void qcom_pmgr_sleep_restore(void) {
+extern "C" int qcom_pmgr_sleep_restore(void) {
     IOLock *l = getLock();
-    if (!l) return;
+    if (!l) return QcomPmgrErrIo;
     IOLockLock(l);
     __atomic_store_n(&gPmgr.sleepArmed, 0u, __ATOMIC_RELEASE);
-    gPmgr.sleepPrepared = false;
+    int rc = 0;
     if (gPmgr.initialized) {
         if (gPmgr.state.atomic_gated_mask) {
             qcom_pmgr_platform_sleep_exit();
-        }
-        if (gPmgr.sleepTcsProgrammed) {
-            (void)programSleepTcsLocked(true, QCOM_PMGR_MODE_OFF);
         }
         if (sheng_adsp_set_sleep_state && gPmgr.smp2pSleepState == 1) {
             gPmgr.smp2pSleepRc = sheng_adsp_set_sleep_state(0);
             gPmgr.smp2pSleepState = 0;
         }
+        if (gPmgr.sleepTcsProgrammed || gPmgr.sleepTcsDirty) {
+            rc = clearSleepTcsWithRetryLocked();
+        }
+    }
+    if (rc == 0) {
+        gPmgr.sleepPrepared = false;
+    } else {
+        gPmgr.sleepPrepared = true;
     }
     IOLockUnlock(l);
+    return rc;
 }
 
 extern "C" size_t qcom_pmgr_audit_format(char *out, size_t cap) {
@@ -727,9 +798,10 @@ extern "C" size_t qcom_pmgr_audit_format(char *out, size_t cap) {
     const QcomPmgrMode mode = static_cast<QcomPmgrMode>(__atomic_load_n(&gPmgr.mode, __ATOMIC_ACQUIRE));
     size_t pos = qcom_pmgr_format_audit(&gPmgr.state, mode, gPmgr.ncpt, out, cap);
     fmtAppend(out, cap, pos,
-              "[pmgr rt] active=%u(to=%u) prog=%u clr=%u busy=%u frozen=%u armed=%u last=%u/%u rc=%d aoss_mol=%u(rc=%d) sync_arcs=%u(%u) smp2p=%d(rc=%d)\n",
+              "[pmgr rt] active=%u(to=%u) prog=%u clr=%u busy=%u dirty=%u frozen=%u armed=%u last=%u/%u rc=%d aoss_mol=%u(rc=%d) sync_arcs=%u(%u) smp2p=%d(rc=%d)\n",
               gPmgr.activeTxns, gPmgr.activeTimeouts,
               gPmgr.sleepProgs, gPmgr.sleepClears, gPmgr.sleepBusySkips,
+              gPmgr.sleepTcsDirty ? 1u : 0u,
               gPmgr.sleepFrozenRejects, __atomic_load_n(&gPmgr.sleepArmed, __ATOMIC_ACQUIRE),
               gPmgr.lastSleepCmds, gPmgr.lastWakeCmds, gPmgr.lastSleepRc,
               gPmgr.aossMolReleased ? 1u : 0u, gPmgr.aossMolRc,

@@ -56,21 +56,29 @@ static void bind_rpmh_specs(QcomPmgrState *st, const uint8_t *cmd_db, size_t cmd
 
         QcomRpmhResource res;
         if (qcom_cmd_db_find(cmd_db, cmd_db_bytes, sp->name, &res) == QcomRpmhOk && res.address) {
+            uint16_t resolved_wake = sp->wake_floor_x;
+            if (sp->kind == QCOM_PMGR_RPMH_ARC && sp->wake_floor_x != 0u) {
+                uint32_t idx = 0u;
+                if (sp->wake_floor_x == 0xffffu) {
+                    if (res.level_count == 0u) {
+                        continue; /* fail closed: missing ARC level table */
+                    }
+                    idx = res.level_count - 1u;
+                } else if (qcom_rpmh_level_index(&res, sp->wake_floor_x, &idx) != QcomRpmhOk) {
+                    continue; /* fail closed: unresolvable wake vlvl */
+                }
+                if (res.levels[idx] == 0u) {
+                    continue; /* fail closed: non-zero wake level resolved to 0 */
+                }
+                resolved_wake = (uint16_t)idx;
+            }
             r->address = res.address;
             r->vcd = res.bcm_vcd;
             r->bcm_unit = res.bcm_unit;
             r->bcm_width = res.bcm_width;
             r->level_count = (uint16_t)res.level_count;
+            r->wake_floor_x = resolved_wake;
             r->bound = 1u;
-            if (sp->kind == QCOM_PMGR_RPMH_ARC && sp->wake_floor_x != 0u) {
-                uint32_t idx = 0u;
-                if (sp->wake_floor_x == 0xffffu) {
-                    idx = res.level_count > 1u ? (res.level_count - 1u) : 0u;
-                } else if (qcom_rpmh_level_index(&res, sp->wake_floor_x, &idx) != QcomRpmhOk) {
-                    idx = 0u;
-                }
-                r->wake_floor_x = (uint16_t)idx;
-            }
             st->cmd_db_bound_count++;
         }
     }
@@ -128,12 +136,15 @@ int qcom_pmgr_gdsc_probe(QcomPmgrState *st, const QcomPmgrIo *io, uint32_t id)
     const int idx = gdsc_index(st, id);
     if (idx < 0 || !io || !io->read32) return QcomPmgrErrArg;
     const QcomPmgrGdscDesc *d = &st->soc->gdscs[idx];
+    QcomPmgrGdscState *gs = &st->gdsc[idx];
+    /* P1-02: Clear valid flags before probing so any read error fails closed. */
+    gs->hw_probed = 0u;
+    gs->hw_on = 0u;
     uint32_t g = 0u, s = 0u;
     if (io->read32(io->ctx, d->domain, d->gdscr, &g) != 0) return QcomPmgrErrIo;
     const uint32_t soff = gdsc_status_offset(d);
     if (soff == d->gdscr) s = g;
     else if (io->read32(io->ctx, d->domain, soff, &s) != 0) return QcomPmgrErrIo;
-    QcomPmgrGdscState *gs = &st->gdsc[idx];
     gs->last_gdscr = g;
     gs->last_status = s;
     gs->hw_on = gdsc_status_matches(d, s, 1) ? 1u : 0u;
@@ -199,31 +210,42 @@ int qcom_pmgr_gdsc_get(QcomPmgrState *st, const QcomPmgrIo *io, uint32_t id)
         gs->refcount++;
         return QcomPmgrOk;
     }
+    uint32_t orig_ctrl = 0u;
+    uint32_t ctrl_reg = 0u;
+    int wrote_ctrl = 0;
     if (d->flags & QCOM_PMGR_GDSC_F_VOTABLE) {
-        uint32_t v = 0u;
-        if (io->read32(io->ctx, d->domain, d->collapse_ctrl, &v) != 0) return QcomPmgrErrIo;
-        if (v & d->collapse_mask) {
-            if (io->write32(io->ctx, d->domain, d->collapse_ctrl, v & ~d->collapse_mask) != 0) {
+        ctrl_reg = d->collapse_ctrl;
+        if (io->read32(io->ctx, d->domain, ctrl_reg, &orig_ctrl) != 0) return QcomPmgrErrIo;
+        if (orig_ctrl & d->collapse_mask) {
+            if (io->write32(io->ctx, d->domain, ctrl_reg, orig_ctrl & ~d->collapse_mask) != 0) {
                 return QcomPmgrErrIo;
             }
+            wrote_ctrl = 1;
         }
     } else {
-        uint32_t g = 0u;
-        if (io->read32(io->ctx, d->domain, d->gdscr, &g) != 0) return QcomPmgrErrIo;
-        if (g & QCOM_PMGR_GDSC_SW_COLLAPSE) {
-            if (io->write32(io->ctx, d->domain, d->gdscr, g & ~QCOM_PMGR_GDSC_SW_COLLAPSE) != 0) {
+        ctrl_reg = d->gdscr;
+        if (io->read32(io->ctx, d->domain, ctrl_reg, &orig_ctrl) != 0) return QcomPmgrErrIo;
+        if (orig_ctrl & QCOM_PMGR_GDSC_SW_COLLAPSE) {
+            if (io->write32(io->ctx, d->domain, ctrl_reg, orig_ctrl & ~QCOM_PMGR_GDSC_SW_COLLAPSE) != 0) {
                 return QcomPmgrErrIo;
             }
+            wrote_ctrl = 1;
         }
     }
     uint32_t status = 0u;
     const int prc = gdsc_poll_pwr(io, d, 1, &status);
     if (prc != QcomPmgrOk) {
         if (prc == QcomPmgrErrTimeout) gs->timeouts++;
+        if (wrote_ctrl) (void)io->write32(io->ctx, d->domain, ctrl_reg, orig_ctrl);
+        (void)qcom_pmgr_gdsc_probe(st, io, id);
         return prc;
     }
     uint32_t g = 0u;
-    if (io->read32(io->ctx, d->domain, d->gdscr, &g) != 0) return QcomPmgrErrIo;
+    if (io->read32(io->ctx, d->domain, d->gdscr, &g) != 0) {
+        if (wrote_ctrl) (void)io->write32(io->ctx, d->domain, ctrl_reg, orig_ctrl);
+        (void)qcom_pmgr_gdsc_probe(st, io, id);
+        return QcomPmgrErrIo;
+    }
     uint32_t want = g;
     if (d->flags & QCOM_PMGR_GDSC_F_RETAIN_MEM) {
         want |= QCOM_PMGR_GDSC_RETAIN_MEM | QCOM_PMGR_GDSC_RETAIN_PERIPH;
@@ -232,7 +254,11 @@ int qcom_pmgr_gdsc_get(QcomPmgrState *st, const QcomPmgrIo *io, uint32_t id)
         want |= QCOM_PMGR_GDSC_RETAIN_FF_ENABLE;
     }
     if (want != g) {
-        if (io->write32(io->ctx, d->domain, d->gdscr, want) != 0) return QcomPmgrErrIo;
+        if (io->write32(io->ctx, d->domain, d->gdscr, want) != 0) {
+            if (wrote_ctrl) (void)io->write32(io->ctx, d->domain, ctrl_reg, orig_ctrl);
+            (void)qcom_pmgr_gdsc_probe(st, io, id);
+            return QcomPmgrErrIo;
+        }
         g = want;
     }
     gs->last_gdscr = g;
@@ -258,23 +284,30 @@ int qcom_pmgr_gdsc_put(QcomPmgrState *st, const QcomPmgrIo *io, uint32_t id, int
         gs->ret_on_skips++;
         return QcomPmgrErrRetOnProtected;
     }
+    uint32_t orig_ctrl = 0u;
+    uint32_t ctrl_reg = 0u;
+    int wrote_ctrl = 0;
     if (d->flags & QCOM_PMGR_GDSC_F_VOTABLE) {
-        uint32_t v = 0u;
-        if (io->read32(io->ctx, d->domain, d->collapse_ctrl, &v) != 0) return QcomPmgrErrIo;
-        if (io->write32(io->ctx, d->domain, d->collapse_ctrl, v | d->collapse_mask) != 0) {
+        ctrl_reg = d->collapse_ctrl;
+        if (io->read32(io->ctx, d->domain, ctrl_reg, &orig_ctrl) != 0) return QcomPmgrErrIo;
+        if (io->write32(io->ctx, d->domain, ctrl_reg, orig_ctrl | d->collapse_mask) != 0) {
             return QcomPmgrErrIo;
         }
+        wrote_ctrl = 1;
     } else {
-        uint32_t g = 0u;
-        if (io->read32(io->ctx, d->domain, d->gdscr, &g) != 0) return QcomPmgrErrIo;
-        if (io->write32(io->ctx, d->domain, d->gdscr, g | QCOM_PMGR_GDSC_SW_COLLAPSE) != 0) {
+        ctrl_reg = d->gdscr;
+        if (io->read32(io->ctx, d->domain, ctrl_reg, &orig_ctrl) != 0) return QcomPmgrErrIo;
+        if (io->write32(io->ctx, d->domain, ctrl_reg, orig_ctrl | QCOM_PMGR_GDSC_SW_COLLAPSE) != 0) {
             return QcomPmgrErrIo;
         }
+        wrote_ctrl = 1;
     }
     uint32_t status = 0u;
     const int prc = gdsc_poll_pwr(io, d, 0, &status);
     if (prc != QcomPmgrOk) {
         if (prc == QcomPmgrErrTimeout) gs->timeouts++;
+        if (wrote_ctrl) (void)io->write32(io->ctx, d->domain, ctrl_reg, orig_ctrl);
+        (void)qcom_pmgr_gdsc_probe(st, io, id);
         return prc;
     }
     gs->refcount = 0u;
@@ -527,6 +560,24 @@ void qcom_pmgr_commit_hw_batch(QcomPmgrState *st, const int *res_indices, unsign
     }
 }
 
+void qcom_pmgr_invalidate_hw(QcomPmgrState *st, int res_idx)
+{
+    if (!st || res_idx < 0 || (uint32_t)res_idx >= st->rpmh_count) return;
+    QcomPmgrRpmhRes *r = &st->rpmh[res_idx];
+    r->hw_valid = 0u;
+    r->hw_x = 0u;
+    r->hw_y = 0u;
+    r->hw_mode = 0u;
+}
+
+void qcom_pmgr_invalidate_hw_batch(QcomPmgrState *st, const int *res_indices, unsigned count)
+{
+    if (!st || !res_indices) return;
+    for (unsigned i = 0u; i < count; ++i) {
+        qcom_pmgr_invalidate_hw(st, res_indices[i]);
+    }
+}
+
 int qcom_pmgr_arc_update(QcomPmgrState *st, int res_idx, uint32_t client_id,
                          uint32_t level_idx, int allow_sleep_drop, int force,
                          QcomPmgrRpmhCmd *out_cmds, unsigned max_cmds, unsigned *out_count)
@@ -602,14 +653,31 @@ int qcom_pmgr_bcm_batch_update(QcomPmgrState *st, uint32_t client_id,
     if (!st || !reqs || !req_count || req_count > QCOM_PMGR_MAX_BATCH_CMDS || !out_cmds || max_cmds < req_count) {
         return QcomPmgrErrArg;
     }
+
+    /* P2-01: Validate every request and client slot capacity BEFORE mutating any client vote. */
+    for (unsigned i = 0u; i < req_count; ++i) {
+        const int idx = reqs[i].res_idx;
+        if (idx < 0 || (uint32_t)idx >= st->rpmh_count) return QcomPmgrErrArg;
+        const QcomPmgrRpmhRes *r = &st->rpmh[idx];
+        if (r->kind != QCOM_PMGR_RPMH_BCM || !r->bound) return QcomPmgrErrNotFound;
+        if (reqs[i].val_x != 0u || reqs[i].val_y != 0u) {
+            int has_slot = 0;
+            for (unsigned c = 0u; c < QCOM_PMGR_RPMH_MAX_CLIENTS; ++c) {
+                if (!r->votes[c].active || r->votes[c].client_id == (uint8_t)client_id) {
+                    has_slot = 1;
+                    break;
+                }
+            }
+            if (!has_slot) return QcomPmgrErrNoSlot;
+        }
+    }
+
     BcmBatchItem items[QCOM_PMGR_MAX_BATCH_CMDS];
     unsigned count = 0u;
 
     for (unsigned i = 0u; i < req_count; ++i) {
         const int idx = reqs[i].res_idx;
-        if (idx < 0 || (uint32_t)idx >= st->rpmh_count) return QcomPmgrErrArg;
         QcomPmgrRpmhRes *r = &st->rpmh[idx];
-        if (r->kind != QCOM_PMGR_RPMH_BCM || !r->bound) return QcomPmgrErrNotFound;
         const int enable = (reqs[i].val_x != 0u || reqs[i].val_y != 0u) ? 1 : 0;
         const int rc = set_client_vote(r, client_id, reqs[i].val_x, reqs[i].val_y, 0u, enable, reqs[i].allow_sleep_drop);
         if (rc != QcomPmgrOk) return rc;
@@ -678,6 +746,7 @@ int qcom_pmgr_build_sleep_tcs(QcomPmgrState *st, QcomPmgrMode mode, unsigned ncp
     unsigned bcm_cnt = 0u, single_cnt = 0u;
     int dropped_coupled_src = 0;
     int has_coupled_dst_drop = 0;
+    int has_coupled_dst_wake = 0;
     int need_coupled_dst = 0;
 
     if (!st->cmd_db_bound_count) {
@@ -731,6 +800,7 @@ int qcom_pmgr_build_sleep_tcs(QcomPmgrState *st, QcomPmgrMode mode, unsigned ncp
                 it->wake_y = r->wake_floor_y;
                 it->has_wake = (it->wake_x || it->wake_y) ? 1u : 0u;
             }
+            if ((r->flags & QCOM_PMGR_RPMH_F_COUPLED_DST) && it->has_wake) has_coupled_dst_wake = 1;
         } else if (r->kind == QCOM_PMGR_RPMH_ARC) {
             SleepSingleItem *it = &singles[single_cnt++];
             it->addr = r->address;
@@ -738,6 +808,7 @@ int qcom_pmgr_build_sleep_tcs(QcomPmgrState *st, QcomPmgrMode mode, unsigned ncp
             const uint32_t wval = (is_active && ax > 0u) ? ax : r->wake_floor_x;
             it->wake_val = wval;
             it->has_wake = wval > 0u ? 1u : 0u;
+            if ((r->flags & QCOM_PMGR_RPMH_F_COUPLED_DST) && it->has_wake) has_coupled_dst_wake = 1;
         } else if (r->kind == QCOM_PMGR_RPMH_VRM) {
             /* High-level Qualcomm VRM invariant: enable/disable is at base + 0x4, never +0x0. */
             SleepSingleItem *it = &singles[single_cnt++];
@@ -745,10 +816,11 @@ int qcom_pmgr_build_sleep_tcs(QcomPmgrState *st, QcomPmgrMode mode, unsigned ncp
             it->sleep_val = 0u;
             it->wake_val = is_active ? 1u : 0u;
             it->has_wake = is_active ? 1u : 0u;
+            if ((r->flags & QCOM_PMGR_RPMH_F_COUPLED_DST) && it->has_wake) has_coupled_dst_wake = 1;
         }
     }
 
-    if (dropped_coupled_src && need_coupled_dst && !has_coupled_dst_drop) {
+    if (dropped_coupled_src && need_coupled_dst && (!has_coupled_dst_drop || !has_coupled_dst_wake)) {
         st->sleep_synth_refused++;
         st->last_synth_rc = QcomPmgrErrCoupledRail;
         return QcomPmgrErrCoupledRail;

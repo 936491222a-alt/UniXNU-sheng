@@ -303,6 +303,15 @@ bool setupRails() {
     const struct {const char *name; uint32_t millivolts;} rails[] = {{"ldob12", 1800}, {"ldob13", 3296}};
     for (unsigned i = 0; i < 2; ++i) {
         if (qcom_pmgr_vrm_vote(rails[i].name, 5u /* SHENG_PMGR_CLIENT_KEYBOARD */, rails[i].millivolts, 7u, 1, 0) != 0) {
+            for (unsigned rev = i; rev > 0; --rev) {
+                int rb = qcom_pmgr_vrm_vote(rails[rev - 1].name, 5u /* SHENG_PMGR_CLIENT_KEYBOARD */,
+                                            rails[rev - 1].millivolts, 7u, 0, 0);
+                if (rb != 0) {
+                    rb = qcom_pmgr_vrm_vote(rails[rev - 1].name, 5u /* SHENG_PMGR_CLIENT_KEYBOARD */,
+                                            rails[rev - 1].millivolts, 7u, 0, 0);
+                }
+                if (rb != 0) IOLog("keyboard: %s rollback failed (%d)\n", rails[rev - 1].name, rb);
+            }
             return fail(2, 0x100 + (int32_t)i);
         }
     }

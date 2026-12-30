@@ -78,7 +78,7 @@ extern "C" volatile uint32_t armcpu_core_midr[16] __attribute__((weak_import)); 
 extern "C" volatile uint32_t armcpu_gic_boot[8] __attribute__((weak_import));                            // ArmCpu
 extern "C" void qcom_pmgr_boot_init(void) __attribute__((weak_import));                                 // QcomPmgr.cpp
 extern "C" int qcom_pmgr_sleep_prepare(int lid_closed) __attribute__((weak_import));                    // QcomPmgr.cpp
-extern "C" void qcom_pmgr_sleep_restore(void) __attribute__((weak_import));                             // QcomPmgr.cpp
+extern "C" int qcom_pmgr_sleep_restore(void) __attribute__((weak_import));                              // QcomPmgr.cpp
 extern "C" void qcom_pmgr_platform_sleep_enter(void) __attribute__((weak_import));                      // QcomPmgr.cpp
 extern "C" void qcom_pmgr_platform_sleep_exit(void) __attribute__((weak_import));                       // QcomPmgr.cpp
 extern "C" {extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));}
@@ -269,7 +269,10 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const uint64_t sleepState = __atomic_exchange_n(&gSleepGenState, 0ull, __ATOMIC_ACQ_REL);
         const uint32_t active = sheng_sleep_state_active(sleepState);
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
-        if (qcom_pmgr_sleep_restore) qcom_pmgr_sleep_restore();
+        if (qcom_pmgr_sleep_restore) {
+            const int pmgrRc = qcom_pmgr_sleep_restore();
+            if (pmgrRc != 0) IOLog("sheng sleep: pmgr TCS cleanup deferred (%d), active votes remain frozen\n", pmgrRc);
+        }
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
@@ -295,7 +298,10 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const uint64_t sleepState = __atomic_exchange_n(&gSleepGenState, 0ull, __ATOMIC_ACQ_REL);
         const uint32_t active = sheng_sleep_state_active(sleepState);
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
-        if (qcom_pmgr_sleep_restore) qcom_pmgr_sleep_restore();
+        if (qcom_pmgr_sleep_restore) {
+            const int pmgrRc = qcom_pmgr_sleep_restore();
+            if (pmgrRc != 0) IOLog("sheng sleep: pmgr TCS cleanup deferred (%d), active votes remain frozen\n", pmgrRc);
+        }
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();

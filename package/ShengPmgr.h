@@ -41,7 +41,7 @@ int qcom_pmgr_gdsc_get_by_id(uint32_t id);
 int qcom_pmgr_gdsc_put_by_id(uint32_t id, int for_suspend);
 int qcom_pmgr_mode_control(int set, uint32_t value);
 int qcom_pmgr_sleep_prepare(int lid_closed);
-void qcom_pmgr_sleep_restore(void);
+int qcom_pmgr_sleep_restore(void);
 void qcom_pmgr_platform_sleep_enter(void);
 void qcom_pmgr_platform_sleep_exit(void);
 size_t qcom_pmgr_audit_format(char *out, size_t cap);

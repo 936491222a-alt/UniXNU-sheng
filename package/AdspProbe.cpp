@@ -96,8 +96,10 @@ int gSleepStateEntry = -1;
 QcomQmp gQmp;
 IOLock *gQmpCallLock, *gQmpStateLock;
 char gQmpReqText[QCOM_QMP_MESSAGE];
-bool gQmpReqPending, gQmpReqDone, gQmpHandling;
+bool gQmpReqPending, gQmpHandling;
+uint32_t gQmpReqSeq, gQmpReqPendingSeq, gQmpDoneSeq;
 int gQmpReqRc;
+uint32_t gVotedLcx, gVotedLmx;
 QcomGlink gGlink;
 bool gGlinkStarted;
 QcomRscLayout gLayout;
@@ -249,10 +251,27 @@ int gTcs = -1;
 // interrupt is not seen still counts (bit 15 of [15]): the WiFi rails show such requests take effect.
 int vote(uint32_t lcx, uint32_t lmx) {
     if (qcom_pmgr_arc_vote_idx) {
-        int rc1 = qcom_pmgr_arc_vote_idx("lcx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, lcx, 1);
+        const uint32_t prevLcx = gVotedLcx;
+        const int rc1 = qcom_pmgr_arc_vote_idx("lcx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, lcx, 1);
+        if (rc1 != 0) return rc1;
         int rc2 = qcom_pmgr_arc_vote_idx("lmx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, lmx, 1);
+        if (rc2 != 0 && lcx == 0u && lmx == 0u) {
+            rc2 = qcom_pmgr_arc_vote_idx("lmx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, lmx, 1);
+        }
+        if (rc2 != 0) {
+            if (lcx != 0u || lmx != 0u) {
+                int rb = qcom_pmgr_arc_vote_idx("lcx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, prevLcx, 1);
+                if (rb != 0) rb = qcom_pmgr_arc_vote_idx("lcx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, prevLcx, 1);
+                if (rb != 0) IOLog("adsp: lcx.lvl rollback to %u failed (%d)\n", prevLcx, rb);
+            } else {
+                gVotedLcx = 0u;
+            }
+            return rc2;
+        }
+        gVotedLcx = lcx;
+        gVotedLmx = lmx;
         native_adsp_stats[15] = (native_adsp_stats[15] & ~0xffff) | (int32_t)(lcx | lmx << 8);
-        return rc1 ? rc1 : rc2;
+        return 0;
     }
     if (gTcs < 0) {
         gTcs = 1;
@@ -444,32 +463,36 @@ template <typename F> bool waitUntil(uint32_t ms, F done) {
 
 void serviceQmpRequest() {
     if (!gQmpStateLock) return;
-    char local[QCOM_QMP_MESSAGE];
-    IOLockLock(gQmpStateLock);
-    if (!gQmpReqPending) { IOLockUnlock(gQmpStateLock); return; }
-    strlcpy(local, gQmpReqText, sizeof local);
-    gQmpReqPending = false;
-    IOLockUnlock(gQmpStateLock);
+    for (;;) {
+        char local[QCOM_QMP_MESSAGE];
+        uint32_t seq = 0u;
+        IOLockLock(gQmpStateLock);
+        if (!gQmpReqPending) { IOLockUnlock(gQmpStateLock); return; }
+        strlcpy(local, gQmpReqText, sizeof local);
+        seq = gQmpReqPendingSeq;
+        gQmpReqPending = false;
+        IOLockUnlock(gQmpStateLock);
 
-    gQmpHandling = true;
-    int rc = 0;
-    if (gQmp.state != QcomQmpOpen) {
-        (void)qcom_qmp_step(&gQmp);
-    }
-    const int sendRc = qcom_qmp_send(&gQmp, local);
-    if (sendRc != QcomQmpSending) {
-        rc = sendRc;
-    } else if (!waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {
-        qcom_qmp_abandon(&gQmp);
-        rc = -ETIMEDOUT;
-    }
-    gQmpHandling = false;
+        gQmpHandling = true;
+        int rc = 0;
+        if (gQmp.state != QcomQmpOpen) {
+            (void)qcom_qmp_step(&gQmp);
+        }
+        const int sendRc = qcom_qmp_send(&gQmp, local);
+        if (sendRc != QcomQmpSending) {
+            rc = sendRc;
+        } else if (!waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {
+            qcom_qmp_abandon(&gQmp);
+            rc = -ETIMEDOUT;
+        }
+        gQmpHandling = false;
 
-    IOLockLock(gQmpStateLock);
-    gQmpReqRc = rc;
-    gQmpReqDone = true;
-    IOLockUnlock(gQmpStateLock);
-    thread_wakeup((event_t)&gQmpReqDone);
+        IOLockLock(gQmpStateLock);
+        gQmpReqRc = rc;
+        gQmpDoneSeq = seq;
+        IOLockUnlock(gQmpStateLock);
+        thread_wakeup((event_t)&gQmpDoneSeq);
+    }
 }
 
 // ---- client glue (DSP thread side) ----
@@ -749,10 +772,12 @@ extern "C" int sheng_aoss_qmp_send(const char *json, uint32_t timeout_ms) {
     if (!timeout_ms) timeout_ms = 1000u;
     IOLockLock(gQmpCallLock);
     IOLockLock(gQmpStateLock);
+    uint32_t mySeq = gQmpReqSeq + 1u;
+    if (mySeq == 0u) mySeq = 1u;
+    gQmpReqSeq = mySeq;
     strlcpy(gQmpReqText, json, sizeof gQmpReqText);
+    gQmpReqPendingSeq = mySeq;
     gQmpReqPending = true;
-    gQmpReqDone = false;
-    gQmpReqRc = -ETIMEDOUT;
     IOLockUnlock(gQmpStateLock);
     wake(kEvQmpReq);
 
@@ -761,20 +786,20 @@ extern "C" int sheng_aoss_qmp_send(const char *json, uint32_t timeout_ms) {
     int rc = -ETIMEDOUT;
     for (;;) {
         IOLockLock(gQmpStateLock);
-        const bool done = gQmpReqDone;
+        const bool done = (gQmpDoneSeq == mySeq);
         if (done) rc = gQmpReqRc;
         IOLockUnlock(gQmpStateLock);
         if (done) break;
         if (mach_absolute_time() >= deadline) {
             IOLockLock(gQmpStateLock);
-            if (gQmpReqDone) rc = gQmpReqRc;
-            else gQmpReqPending = false;
+            if (gQmpDoneSeq == mySeq) rc = gQmpReqRc;
+            else if (gQmpReqPendingSeq == mySeq) gQmpReqPending = false;
             IOLockUnlock(gQmpStateLock);
             break;
         }
-        assert_wait_deadline((event_t)&gQmpReqDone, THREAD_UNINT, deadline);
+        assert_wait_deadline((event_t)&gQmpDoneSeq, THREAD_UNINT, deadline);
         IOLockLock(gQmpStateLock);
-        const bool ready = gQmpReqDone;
+        const bool ready = (gQmpDoneSeq == mySeq);
         IOLockUnlock(gQmpStateLock);
         if (ready) {
             clear_wait(current_thread(), THREAD_AWAKENED);
