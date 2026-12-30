@@ -75,7 +75,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           PAGE_SIZE: ${{ inputs.page_size }}
         run: |
-          eval "$(python3 - device/configs/companion-pins.toml <<'PY'
+          PIN_EXPORTS="$(python3 - device/configs/companion-pins.toml <<'PY'
           import re, shlex, sys
           from pathlib import Path
 
@@ -106,6 +106,14 @@ jobs:
               print(f'PIN_{key.upper()}={shlex.quote(sha)}')
           PY
           )"
+          eval "$PIN_EXPORTS"
+          for var in PIN_UNIXNU PIN_NATIVEMETAL PIN_UEFI; do
+            val="${!var:-}"
+            if ! [[ "$val" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Invalid or missing companion pin $var: $val" >&2
+              exit 1
+            fi
+          done
           resolve_ref() {
             local repo="$1"
             local override="$2"
@@ -280,17 +288,28 @@ jobs:
           python3 scripts/download-sheng-firmware.py
           python3 scripts/extract-sheng-firmware.py --delete-archive
           python3 - <<'PY'
-          import hashlib, json
+          import hashlib, json, re
           from pathlib import Path
           manifest = json.loads(Path("firmware/fingerprint/manifest.json").read_text(encoding="utf-8"))
-          fw_dir = Path(".cache/firmware/qcom/sm8550/sheng")
-          for name, exp in sorted(manifest["files"].items()):
-              p = fw_dir / name
-              if not p.is_file():
+          files = manifest.get("files")
+          if not isinstance(files, dict) or not files:
+              raise SystemExit("Fingerprint TA manifest has no files")
+          required = {"fpcsheng.mbn", "keymint.mbn"}
+          missing = required - set(files.keys())
+          if missing:
+              raise SystemExit(f"Fingerprint TA manifest missing required entries: {sorted(missing)}")
+          fw_dir = Path(".cache/firmware/qcom/sm8550/sheng").resolve()
+          for name, exp in sorted(files.items()):
+              if Path(name).name != name or name in ("", ".", ".."):
+                  raise SystemExit(f"Invalid TA filename in manifest: {name!r}")
+              p = (fw_dir / name).resolve()
+              if p.parent != fw_dir or not p.is_file():
                   raise SystemExit(f"Missing extracted fingerprint TA: {p}")
               data = p.read_bytes()
               digest = hashlib.sha256(data).hexdigest()
               allowed = [exp["sha256"]] + list(exp.get("alt_sha256", []))
+              if not all(isinstance(x, str) and re.fullmatch(r"[0-9a-f]{64}", x) for x in allowed):
+                  raise SystemExit(f"Malformed SHA-256 in manifest for {name}")
               if len(data) != exp["bytes"] or digest not in allowed:
                   raise SystemExit(f"TA mismatch for {name}: len={len(data)} sha256={digest}")
               print(f"Verified TA {name}: {len(data)} bytes sha256={digest}")
@@ -330,12 +349,24 @@ jobs:
       - name: Stage device artifacts
         env:
           BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
+          TARGET_RAM: ${{ inputs.ram }}
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
           mkdir -p artifacts
-          cp "$WORK_DIR"/boot/boot*.img "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" artifacts/
+          if [ "$TARGET_RAM" = "all" ]; then
+            EXPECTED_BOOTS="boot-8gb.img boot-12gb.img boot-16gb.img"
+          else
+            EXPECTED_BOOTS="boot-${TARGET_RAM}.img"
+          fi
+          for b in $EXPECTED_BOOTS; do
+            [ -f "$WORK_DIR/boot/$b" ] || { echo "Missing expected boot image: $WORK_DIR/boot/$b" >&2; exit 1; }
+            cp "$WORK_DIR/boot/$b" artifacts/
+          done
+          cp "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" artifacts/
           [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" artifacts/
-          if [ "$BUILD_ROOT_STORAGE" = true ] && [ -f "$WORK_DIR/userdata/userdata-root.img" ]; then
+          if [ "$BUILD_ROOT_STORAGE" = true ]; then
+            [ -f "$WORK_DIR/userdata/userdata-root.img" ] || { echo "Missing expected userdata-root.img" >&2; exit 1; }
+            [ -f "$WORK_DIR/userdata/userdata-root.json" ] || { echo "Missing expected userdata-root.json" >&2; exit 1; }
             cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
             zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
           fi

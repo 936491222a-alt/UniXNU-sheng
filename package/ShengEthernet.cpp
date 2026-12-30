@@ -376,6 +376,7 @@ public:
                      reqType == SHENG_A80211_IOC_SCAN_REQ ||
                      reqType == SHENG_A80211_IOC_SCAN_REQ_MULTIPLE);
                 if (set && !administrator && !wlanAuthAllowed) result = kIOReturnNotPrivileged;
+                else if (set && reqType == SHENG_A80211_IOC_CIPHER_KEY && sent < length) result = EINVAL;
                 else {
                     if (sent < length) memset(input + kDataAt + sent, 0, length - sent);   // what the caller did not send is zero
                     // When boot-arg awdl=1 is active, en0 advertises APPLE80211_CAP_AWDL (bit 32) and
