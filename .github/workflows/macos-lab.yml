@@ -3,6 +3,10 @@ name: sheng macOS lab
 on:
   workflow_dispatch:
     inputs:
+      core_repo:
+        description: UniXNU core GitHub repository (owner/repo)
+        type: string
+        default: "UniXNU/UniXNU"
       core_ref:
         description: UniXNU core ref (empty uses pinned configs/companion-pins.toml on tags/main, or matching branch on feature branches)
         type: string
@@ -69,6 +73,7 @@ jobs:
       - name: Resolve refs and build target
         id: refs
         env:
+          INPUT_CORE_REPO: ${{ inputs.core_repo }}
           INPUT_CORE_REF: ${{ inputs.core_ref }}
           INPUT_NATIVEMETAL_REF: ${{ inputs.nativemetal_ref }}
           REF_TYPE: ${{ github.ref_type }}
@@ -129,10 +134,12 @@ jobs:
               echo "$pinned"
             fi
           }
-          CORE_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_CORE_REF" "$PIN_UNIXNU")
+          INPUT_CORE_REPO="${INPUT_CORE_REPO:-UniXNU/UniXNU}"
+          CORE_REF=$(resolve_ref "$INPUT_CORE_REPO" "$INPUT_CORE_REF" "$PIN_UNIXNU")
           NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "$INPUT_NATIVEMETAL_REF" "$PIN_NATIVEMETAL")
           UEFI_REF="$PIN_UEFI"
           echo "Resolved companion refs (ref=${REF_TYPE}:${REF_NAME}):"
+          echo "  UniXNU repo: $INPUT_CORE_REPO"
           echo "  UniXNU:      $CORE_REF"
           echo "  NativeMetal: $NATIVEMETAL_REF"
           echo "  uefi-sheng:  $UEFI_REF"
@@ -150,7 +157,7 @@ jobs:
       - name: Check out core sources
         uses: actions/checkout@v4
         with:
-          repository: UniXNU/UniXNU
+          repository: ${{ inputs.core_repo }}
           ref: ${{ steps.refs.outputs.core_ref }}
           path: UniXNU
           submodules: recursive
