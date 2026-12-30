@@ -2559,6 +2559,7 @@ static uint32_t dpu9SwitchRefreshLocked(Dpu9State &st, const RefreshMode &target
         if (&sheng_display_standby_panel_frc_pre) {
             latch.preRc = sheng_display_standby_panel_frc_pre(oldHz, target.hz);
         }
+        if (latch.preRc != 0) return 9u;
         if (!refreshWaitFrameEdgeLocked(st, frame0)) return 7u;
         if (!refreshWaitLineLocked(st)) return 6u;
         frame0 = readFramePairLocked(st);
@@ -2699,14 +2700,29 @@ static bool dpu9SetRefreshRate(void *ctx, uint32_t hz) {
             if (&sheng_display_standby_panel_frc_post) {
                 postRc = sheng_display_standby_panel_frc_post(hz);
             }
+            if (postRc != 0) {
+                err = 10u;
+                ok = false;
+            }
         }
-        if (ok && latch.pending) {
+        if (latch.pending) {
             if (!mmio.entered()) {
-                err = 2u;
+                if (ok) err = 2u;
                 ok = false;
             } else {
-                err = dpu9FinishRefreshLocked(*st, latch);
-                ok = (err == 0u);
+                const uint32_t finErr = dpu9FinishRefreshLocked(*st, latch);
+                if (ok && finErr != 0u) {
+                    err = finErr;
+                    ok = false;
+                }
+                if (!ok && finErr == 0u) {
+                    if (const RefreshMode *oldMode = refreshModeForHz(oldHz)) {
+                        RefreshLatch rbLatch{};
+                        if (dpu9SwitchRefreshLocked(*st, *oldMode, hz, false, rbLatch) == 0u && rbLatch.pending) {
+                            (void)dpu9FinishRefreshLocked(*st, rbLatch);
+                        }
+                    }
+                }
             }
         }
     }
