@@ -19,12 +19,48 @@ APP_NAME="ShengTabletUI.app"
 LABEL="org.unixnu.sheng-tablet-ui"
 PLIST_DST="/Library/LaunchAgents/${LABEL}.plist"
 
+launchctl_is_missing() {
+    rc=$1
+    out=$2
+    [ "$rc" -eq 113 ] && return 0
+    printf '%s\n' "$out" | /usr/bin/grep -qE 'Could not find service|Could not find domain'
+}
+
+defaults_delete_if_present() {
+    if [ "$1" = "root" ]; then
+        out=$(/usr/bin/defaults read "$LABEL" "$2" 2>&1) && rc=0 || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            /usr/bin/defaults delete "$LABEL" "$2"
+        elif ! printf '%s\n' "$out" | /usr/bin/grep -q 'does not exist'; then
+            echo "$out" >&2
+            return "$rc"
+        fi
+    else
+        out=$(/usr/bin/sudo -u "$1" /usr/bin/defaults read "$LABEL" "$2" 2>&1) && rc=0 || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            /usr/bin/sudo -u "$1" /usr/bin/defaults delete "$LABEL" "$2"
+        elif ! printf '%s\n' "$out" | /usr/bin/grep -q 'does not exist'; then
+            echo "$out" >&2
+            return "$rc"
+        fi
+    fi
+}
+
+pkill_if_running() {
+    pg_rc=0
+    /usr/bin/pgrep -x "$1" >/dev/null 2>&1 || pg_rc=$?
+    if [ "$pg_rc" -eq 0 ]; then
+        /usr/bin/pkill -x "$1"
+        [ -n "${2:-}" ] && sleep "$2"
+    elif [ "$pg_rc" -ne 1 ]; then
+        echo "pgrep -x $1 failed (rc=$pg_rc)" >&2
+        return "$pg_rc"
+    fi
+}
+
 echo "==> [1/5] Installing ${APP_NAME} to /Applications"
 if [ -d "/Applications/$APP_NAME" ]; then
-    if /usr/bin/pgrep -x ShengTabletUI >/dev/null 2>&1; then
-        /usr/bin/pkill -x ShengTabletUI
-        sleep 1
-    fi
+    pkill_if_running ShengTabletUI 1
     /bin/rm -rf "/Applications/$APP_NAME"
 fi
 /usr/bin/ditto "$HERE/$APP_NAME" "/Applications/$APP_NAME"
@@ -38,20 +74,26 @@ echo "==> [2/5] Installing probe tool to /usr/local/bin"
 
 echo "==> [3/5] Configuring keyboardtype and default vkbd backend"
 KBPLIST=/Library/Preferences/com.apple.keyboardtype.plist
-if ! /usr/libexec/PlistBuddy -c 'Print :keyboardtype' "$KBPLIST" >/dev/null 2>&1; then
-    /usr/libexec/PlistBuddy -c 'Add :keyboardtype dict' "$KBPLIST"
+pb_out=$(/usr/libexec/PlistBuddy -c 'Print :keyboardtype' "$KBPLIST" 2>&1) && pb_rc=0 || pb_rc=$?
+if [ "$pb_rc" -ne 0 ]; then
+    if printf '%s\n' "$pb_out" | /usr/bin/grep -qE "Does Not Exist|File Doesn't Exist"; then
+        /usr/libexec/PlistBuddy -c 'Add :keyboardtype dict' "$KBPLIST"
+    else
+        echo "$pb_out" >&2
+        exit "$pb_rc"
+    fi
 fi
-if /usr/libexec/PlistBuddy -c 'Print :keyboardtype:1-1575-0' "$KBPLIST" >/dev/null 2>&1; then
+pb_out=$(/usr/libexec/PlistBuddy -c 'Print :keyboardtype:1-1575-0' "$KBPLIST" 2>&1) && pb_rc=0 || pb_rc=$?
+if [ "$pb_rc" -eq 0 ]; then
     /usr/libexec/PlistBuddy -c 'Set :keyboardtype:1-1575-0 40' "$KBPLIST"
-else
+elif printf '%s\n' "$pb_out" | /usr/bin/grep -qE "Does Not Exist|File Doesn't Exist"; then
     /usr/libexec/PlistBuddy -c 'Add :keyboardtype:1-1575-0 integer 40' "$KBPLIST"
+else
+    echo "$pb_out" >&2
+    exit "$pb_rc"
 fi
-if /usr/bin/pgrep -x KeyboardSetupAssistant >/dev/null 2>&1; then
-    /usr/bin/pkill -x KeyboardSetupAssistant
-fi
-if /usr/bin/defaults read "$LABEL" ShengKeyboardBackend >/dev/null 2>&1; then
-    /usr/bin/defaults delete "$LABEL" ShengKeyboardBackend
-fi
+pkill_if_running KeyboardSetupAssistant
+defaults_delete_if_present root ShengKeyboardBackend
 
 echo "==> [4/5] Installing LaunchAgent ($PLIST_DST)"
 /usr/bin/install -m 644 -o root -g wheel "$HERE/$LABEL.plist" "$PLIST_DST"
@@ -65,15 +107,11 @@ CONSOLE_USER=$(/usr/bin/stat -f %Su /dev/console 2>/dev/null || echo "")
 CONSOLE_UID=""
 if [ "$CONSOLE_USER" != "root" ] && [ -n "$CONSOLE_USER" ]; then
     CONSOLE_UID=$(/usr/bin/id -u "$CONSOLE_USER")
-    if /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/defaults read "$LABEL" ShengKeyboardBackend >/dev/null 2>&1; then
-        /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/defaults delete "$LABEL" ShengKeyboardBackend
-    fi
+    defaults_delete_if_present "$CONSOLE_USER" ShengKeyboardBackend
     /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/defaults write "$LABEL" ShengKeyboardBackend -string vkbd
 fi
 ACTIVE_GUI_UID="${CONSOLE_UID:-0}"
-if /usr/bin/pgrep -x ShengTabletUI >/dev/null 2>&1; then
-    /usr/bin/pkill -x ShengTabletUI
-fi
+pkill_if_running ShengTabletUI
 # bootout marks the label disabled in disabled.<uid>.plist, so always run enable AFTER bootout/bootstrap
 # for every user domain and gui/0; otherwise future cold boots and loginwindow sessions skip auto-load.
 UID_LIST=$( (
@@ -91,15 +129,27 @@ for u in $UID_LIST; do
         fi
     done
     [ -n "$uh" ] && /bin/rm -f "$uh/Library/LaunchAgents/$LABEL.plist"
-    if /bin/launchctl print "gui/$u/$LABEL" >/dev/null 2>&1; then
+    svc_out=$(/bin/launchctl print "gui/$u/$LABEL" 2>&1) && svc_rc=0 || svc_rc=$?
+    if [ "$svc_rc" -eq 0 ]; then
         /bin/launchctl bootout "gui/$u/$LABEL"
+    elif ! launchctl_is_missing "$svc_rc" "$svc_out"; then
+        echo "$svc_out" >&2
+        exit "$svc_rc"
     fi
-    if [ "$u" = "$ACTIVE_GUI_UID" ] || /bin/launchctl print "gui/$u" >/dev/null 2>&1; then
+    dom_out=$(/bin/launchctl print "gui/$u" 2>&1) && dom_rc=0 || dom_rc=$?
+    if [ "$u" = "$ACTIVE_GUI_UID" ] || [ "$dom_rc" -eq 0 ]; then
         /bin/launchctl enable "gui/$u/$LABEL"
         /bin/launchctl bootstrap "gui/$u" "$PLIST_DST"
         /bin/launchctl enable "gui/$u/$LABEL"
+    elif launchctl_is_missing "$dom_rc" "$dom_out"; then
+        en_out=$(/bin/launchctl enable "gui/$u/$LABEL" 2>&1) && en_rc=0 || en_rc=$?
+        if [ "$en_rc" -ne 0 ] && ! launchctl_is_missing "$en_rc" "$en_out"; then
+            echo "$en_out" >&2
+            exit "$en_rc"
+        fi
     else
-        /bin/launchctl enable "gui/$u/$LABEL" || echo "WARN: launchctl enable gui/$u/$LABEL skipped (session inactive)" >&2
+        echo "$dom_out" >&2
+        exit "$dom_rc"
     fi
 done
 /bin/rm -f /tmp/sheng-tablet-ui.log /tmp/sheng-tablet-ui.err

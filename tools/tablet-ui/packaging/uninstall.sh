@@ -9,13 +9,28 @@ fi
 
 STATUS=0
 
+launchctl_is_missing() {
+    rc=$1
+    out=$2
+    [ "$rc" -eq 113 ] && return 0
+    printf '%s\n' "$out" | /usr/bin/grep -qE 'Could not find service|Could not find domain'
+}
+
 /bin/echo "正在停止 ShengTabletUI ..."
-if /usr/bin/pgrep -x ShengTabletUI >/dev/null 2>&1; then
+pg_rc=0
+/usr/bin/pgrep -x ShengTabletUI >/dev/null 2>&1 || pg_rc=$?
+if [ "$pg_rc" -eq 0 ]; then
     /usr/bin/pkill -x ShengTabletUI || STATUS=1
     sleep 1
-    if /usr/bin/pgrep -x ShengTabletUI >/dev/null 2>&1; then
+    pg_rc2=0
+    /usr/bin/pgrep -x ShengTabletUI >/dev/null 2>&1 || pg_rc2=$?
+    if [ "$pg_rc2" -eq 0 ]; then
         /usr/bin/pkill -9 -x ShengTabletUI || STATUS=1
+    elif [ "$pg_rc2" -gt 1 ]; then
+        STATUS=1
     fi
+elif [ "$pg_rc" -gt 1 ]; then
+    STATUS=1
 fi
 
 # Remove LaunchAgent from every logged-in / background GUI session that might hold it.
@@ -26,9 +41,13 @@ UID_LIST=$( (
     echo 0
 ) | /usr/bin/sort -u )
 for uid in $UID_LIST; do
-    if /bin/launchctl print "gui/${uid}/org.unixnu.sheng-tablet-ui" >/dev/null 2>&1; then
+    svc_out=$(/bin/launchctl print "gui/${uid}/org.unixnu.sheng-tablet-ui" 2>&1) && svc_rc=0 || svc_rc=$?
+    if [ "$svc_rc" -eq 0 ]; then
         /bin/launchctl bootout "gui/${uid}/org.unixnu.sheng-tablet-ui" || STATUS=1
         /bin/launchctl enable "gui/${uid}/org.unixnu.sheng-tablet-ui" || STATUS=1
+    elif ! launchctl_is_missing "$svc_rc" "$svc_out"; then
+        echo "$svc_out" >&2
+        STATUS=1
     fi
 done
 
