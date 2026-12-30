@@ -568,8 +568,12 @@ int main() {
             mock_bss_mode = MockBssMode::ProtectedSae;
             assert(associate(krq_sae_pass) == 0 && calls == 0 && sae_calls == 1 && !load_auth_state().externalEap);
 
-            // Same-SSID Enterprise BSS + SAE BSS MUST still allow SAE-only join (P2-02 regression).
+            // Same-SSID Enterprise BSS (...55) + SAE BSS (...66):
+            // 1. Explicitly pinning the Enterprise BSSID (...55) MUST still fail EINVAL for SAE-only.
+            // 2. Clearing the request BSSID MUST allow SAE-only join to match the SAE BSS (...66).
             sae_calls = 0; mock_bss_count = 2; mock_bss_mode = MockBssMode::MixedEnterpriseAndSae;
+            assert(associate(krq_sae_pass) == EINVAL && calls == 0 && sae_calls == 0);
+            memset(wire + 0x34, 0, 6);
             assert(associate(krq_sae_pass) == 0 && calls == 0 && sae_calls == 1 && !load_auth_state().externalEap);
             mock_bss_count = 0; mock_bss_mode = MockBssMode::None;
         }

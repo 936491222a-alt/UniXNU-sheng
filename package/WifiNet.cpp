@@ -1633,7 +1633,10 @@ void autoJoin(void *, wait_result_t) {
   const bool hasPsk = psk[0] != 0; const size_t sl = strlen(ssid), pl = strlen(psk);
   uint32_t mode = 0; PE_parse_boot_argn("wifi-aj", &mode, sizeof mode);
   const bool keep = mode == 2;
-  gKeepJoin = keep;
+  {
+    StateLockGuard guard(gLock);
+    gKeepJoin = keep;
+  }
   log(6, "wifi-net: auto join of a network with a %zu byte name and a %zu byte key", sl, pl);
   for (unsigned round = 0; round < 40; ++round) {
     IOSleep(3000);
