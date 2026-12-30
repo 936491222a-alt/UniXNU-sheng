@@ -44,12 +44,18 @@ prefix = r'''
 #include <cstring>
 #include <cerrno>
 #include <cstdio>
+#include <mutex>
 #include <vector>
 #include "nw_abi.h"
 #include "WifiScan.h"
 #include "WifiScanPolicy.h"
 #define SHENG_POWER_POLICY_IMPL 1
 #include "ShengPowerPolicy.h"
+using lck_mtx_t = std::mutex;
+static inline void lck_mtx_lock(lck_mtx_t *m) { m->lock(); }
+static inline void lck_mtx_unlock(lck_mtx_t *m) { m->unlock(); }
+static std::mutex gTestMutex;
+static lck_mtx_t *gLock = &gTestMutex;
 volatile uint32_t sheng_power_mode = SHENG_PM_AUTO;
 static volatile uint32_t gPowerSaveMode;
 static uint64_t gLastPsScanMs;
@@ -63,15 +69,20 @@ struct apple80211req { uint32_t req_len; user_addr_t req_data; uint32_t req_kern
 static bool copy_fault, gUserJoin, gKeepJoin, had_bssid, had_key;
 struct AuthState { uint32_t authUpper; bool externalEap; bool keyed; };
 static uint64_t gAuthState;
+static uint64_t gDisconnectGen;
 static int ent_calls, pmk_calls, pmk_error;
 static uint8_t last_pmk[32];
-enum class MockBssMode { None, Enterprise8021x, ProtectedPsk, StaleEnterprise8021x };
+enum class MockBssMode { None, Open, Enterprise8021x, ProtectedPsk, StaleEnterprise8021x };
 static MockBssMode mock_bss_mode = MockBssMode::None;
 static int nw_wifi_bss_get_mock(int i, nw_bss_info *out) {
     if (mock_bss_mode == MockBssMode::None || i != 0 || !out) return -1;
     memset(out, 0, sizeof *out);
     out->ssid_len = 8; memcpy(out->ssid, "test-net", 8);
     memcpy(out->bssid, "\x02\x11\x22\x33\x44\x55", 6);
+    if (mock_bss_mode == MockBssMode::Open) {
+        out->caps = 0x0001; // ESS, no Privacy bit, no RSN/WPA IE
+        return 0;
+    }
     out->caps = 0x0010;
     if (mock_bss_mode == MockBssMode::StaleEnterprise8021x) out->age_ms = SHENG_WIFI_HELD_MS + 1000;
     if (mock_bss_mode == MockBssMode::Enterprise8021x || mock_bss_mode == MockBssMode::StaleEnterprise8021x) {
@@ -231,7 +242,13 @@ int main() {
             assert(!memcmp(seen_key, wire + 0x48 + shift, n));
         }
         rq = fixture(length, 0, 0); memset(wire + 0x30 + shift, 0, 6);
+        // Explicit Open (APPLE80211_AUTHTYPE_NONE = 0x01) succeeds without key.
+        if (length == 656) put32(0x0c, 0x01u);
+        else { uint16_t open16 = 0x01u; memcpy(wire + 0x08, &open16, 2); }
         assert(associate(rq) == 0 && calls == 1 && !had_key && !had_bssid && !load_auth_state().keyed);
+        // Keyless auth_upper=0 with no fresh BSS cache (Unknown security) MUST fail EINVAL (no silent fallback to Open).
+        rq = fixture(length, 0, 0); memset(wire + 0x30 + shift, 0, 6);
+        assert(associate(rq) == EINVAL && calls == 0);
         for (unsigned n : {1u, 7u, 64u, 65u}) {
             rq = fixture(length, n, 10); assert(associate(rq) == EINVAL && calls == 0);
         }
@@ -455,18 +472,31 @@ int main() {
         assert(associate(psk_nokey) == EINVAL && calls == 0 && ent_calls == 0);
         mock_bss_count = 0; mock_bss_mode = MockBssMode::None;
 
-        // Keyed join with explicit Open (0x01) or strict Enterprise (0x08/0x40) MUST fail EINVAL.
-        for (uint32_t bad_keyed_auth : {0x01u, 0x02u, 0x08u, 0x40u}) {
+        // Keyed join with explicit Open (0x01) or Enterprise (0x02/0x04/0x08/0x40) MUST fail EINVAL.
+        for (uint32_t bad_keyed_auth : {0x01u, 0x02u, 0x04u, 0x08u, 0x40u}) {
             calls = 0; ent_calls = 0;
             apple80211req krq_bad = fixture(656, 32, 6);
             memcpy(reinterpret_cast<uint8_t *>(krq_bad.req_data) + 12, &bad_keyed_auth, 4);
             assert(associate(krq_bad) == EINVAL && calls == 0 && ent_calls == 0);
         }
+        // Keyed join with Personal WPA2-PSK (0x10) or WPA3-SAE (0x200) succeeds.
+        for (uint32_t ok_keyed_auth : {0x10u, 0x200u}) {
+            calls = 0; ent_calls = 0;
+            apple80211req krq_ok = fixture(656, 32, 6);
+            memcpy(reinterpret_cast<uint8_t *>(krq_ok.req_data) + 12, &ok_keyed_auth, 4);
+            assert(associate(krq_ok) == 0 && calls == 1 && ent_calls == 0 && !load_auth_state().externalEap);
+        }
 
-        // Stale 802.1X scan-cache entry must be ignored by classify_bss_security.
+        // Fresh Open BSS in scan cache allows keyless auth_upper=0 join as Open.
+        calls = 0; ent_calls = 0; mock_bss_count = 1; mock_bss_mode = MockBssMode::Open;
+        apple80211req open_cached = fixture(656, 0, 0);
+        assert(associate(open_cached) == 0 && calls == 1 && ent_calls == 0 && !load_auth_state().externalEap);
+        mock_bss_count = 0; mock_bss_mode = MockBssMode::None;
+
+        // Stale 802.1X scan-cache entry resolves to Unknown and MUST fail EINVAL (never fall back to Open).
         calls = 0; ent_calls = 0; mock_bss_count = 1; mock_bss_mode = MockBssMode::StaleEnterprise8021x;
         apple80211req stale_rq = fixture(656, 0, 0);
-        assert(associate(stale_rq) == 0 && calls == 1 && ent_calls == 0 && !load_auth_state().externalEap);
+        assert(associate(stale_rq) == EINVAL && calls == 0 && ent_calls == 0 && !load_auth_state().externalEap);
         mock_bss_count = 0; mock_bss_mode = MockBssMode::None;
 
         // RSN scan-cache positive classification when auth_upper == 0 routes to enterprise.
@@ -525,13 +555,36 @@ int main() {
         klen = 32u; memcpy(kbuf + 4, &klen, 4);
         for (uint8_t i = 0; i < 32; ++i) kbuf[16 + i] = static_cast<uint8_t>(0xa0u + i);
         assert(cipher_key_set(krq) == 0 && pmk_calls == 1 && last_pmk[0] == 0xa0u && last_pmk[31] == 0xbfu);
+        // Valid 32B PMK with truncated outer buffer (< 48B) MUST fail EINVAL.
+        {
+            apple80211req trunc32 = {40, reinterpret_cast<user_addr_t>(kbuf)};
+            assert(cipher_key_set(trunc32) == EINVAL && pmk_calls == 1);
+        }
+        // Valid 64B MSK (distinct halves) forwards exact first 32 bytes; truncated outer (< 80B) fails EINVAL.
         kcipher = 9u; klen = 64u;
         memcpy(kbuf + 4, &klen, 4); memcpy(kbuf + 8, &kcipher, 4);
-        assert(cipher_key_set(krq) == 0 && pmk_calls == 2);   // 64-byte MSK (first 32B PMK) accepted
+        for (uint8_t i = 0; i < 32; ++i) { kbuf[16 + i] = static_cast<uint8_t>(0x10u + i); kbuf[48 + i] = static_cast<uint8_t>(0xe0u + i); }
+        {
+            apple80211req trunc64 = {64, reinterpret_cast<user_addr_t>(kbuf)};
+            assert(cipher_key_set(trunc64) == EINVAL && pmk_calls == 1);
+        }
+        memset(last_pmk, 0, sizeof last_pmk);
+        assert(cipher_key_set(krq) == 0 && pmk_calls == 2 && last_pmk[0] == 0x10u && last_pmk[31] == 0x2fu);
         // Invalid PMK lengths (16, 33, 60, out-of-bounds) rejected with EINVAL.
         for (uint32_t bad_klen : {16u, 33u, 60u, 140u}) {
             memcpy(kbuf + 4, &bad_klen, 4);
             assert(cipher_key_set(krq) == EINVAL && pmk_calls == 2);
+        }
+        // Disconnect generation increments on disconnect_user and on_link_lost (invalidating stale eapolclient UserClients).
+        {
+            const uint64_t gen0 = gDisconnectGen;
+            on_link_lost(23);
+            assert(gDisconnectGen == gen0 + 1 && !load_auth_state().externalEap);
+            store_auth_state({0x04u, true, true});
+            disconnect_user();
+            assert(gDisconnectGen == gen0 + 2 && !load_auth_state().externalEap);
+            gLinkSuppressed = false;
+            store_auth_state({0x04u, true, true});
         }
         klen = 32u; memcpy(kbuf + 4, &klen, 4);
         pmk_error = -22;   // Linux -EINVAL -> Darwin EINVAL

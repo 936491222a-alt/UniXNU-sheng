@@ -50,6 +50,7 @@ extern "C" void sheng_ethernet_static_init(void) __asm__("__GLOBAL__sub_I_ShengE
 // Result of the probe: 0 not run, 1 started, negative: the step that failed.
 extern "C" volatile int sheng_ethernet_state = 0;
 extern "C" void sheng_wifi_awdl_radio_power(int on) __attribute__((weak_import));
+extern "C" uint64_t sheng_wifi_disconnect_gen(void) __attribute__((weak_import));
 // The WiFi module's transmit function (consumes the frame; WifiNet.cpp), its Apple80211 request handler (an errno) and its link
 // state, once it attached.
 static int (*volatile gWifiOutput)(mbuf_t);
@@ -67,6 +68,7 @@ static volatile bool gAwdlEnabled;
 #define SHENG_A80211_IOC_CIPHER_KEY        3
 #define SHENG_A80211_IOC_SCAN_REQ          10
 #define SHENG_A80211_IOC_CARD_CAPS         12
+#define SHENG_A80211_IOC_ASSOCIATE         20
 #define SHENG_A80211_IOC_SCAN_REQ_MULTIPLE 86
 #define SHENG_A80211_IOC_VIRTUAL_IF_CREATE 94
 #define SHENG_A80211_IOC_VIRTUAL_IF_DELETE 95
@@ -174,6 +176,7 @@ class ShengWifiUserClient : public IOUserClient {
     bool administrator = false;
     bool wlanAuth = false;
     bool isAwdl = false;
+    uint64_t openDisconnectGen = 0;
     IOBufferMemoryDescriptor *eventRingBuffer = nullptr;
     IOBufferMemoryDescriptor *eventRingState = nullptr;
     OSAsyncReference64 eventAsyncRef = {};
@@ -181,6 +184,10 @@ class ShengWifiUserClient : public IOUserClient {
     bool eventPipeRegistered = false;
     uint16_t eventSeq = 0;
     ShengWifiUserClient *eventPipeNext = nullptr;
+    static void scrubBuffer(void *buf, size_t len) {
+        volatile uint8_t *p = static_cast<volatile uint8_t *>(buf);
+        for (size_t i = 0; i < len; ++i) p[i] = 0;
+    }
 public:
     void setIsAwdl(bool value) { isAwdl = value; }
     bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override {
@@ -191,6 +198,7 @@ public:
             if (ent == kOSBooleanTrue) wlanAuth = true;
             OSSafeReleaseNULL(ent);
         }
+        if (&sheng_wifi_disconnect_gen) openDisconnectGen = sheng_wifi_disconnect_gen();
         return true;
     }
     void haltEventPipe() {
@@ -354,6 +362,7 @@ public:
         } else if (args->structureInput && args->structureInputSize == kInputSize) {
             memcpy(input, args->structureInput, kInputSize); have = true;
         }
+        bool sensitiveSet = false;
         if (have) {
             uint32_t code, sent, length;
             memcpy(&code, input, 4); memcpy(&sent, input + 4, 4); memcpy(&length, input + kRequestAt + 24, 4);
@@ -371,12 +380,15 @@ public:
             if ((set || code == SHENG_SIOCGA80211) && length <= kDataMax && sent <= kDataMax) {
                 int32_t reqType = 0;
                 memcpy(&reqType, input + kRequestAt + 16, 4);
+                sensitiveSet = set && (reqType == SHENG_A80211_IOC_CIPHER_KEY || reqType == SHENG_A80211_IOC_ASSOCIATE);
                 const bool wlanAuthAllowed = wlanAuth && !isAwdl &&
                     (reqType == SHENG_A80211_IOC_CIPHER_KEY ||
                      reqType == SHENG_A80211_IOC_SCAN_REQ ||
                      reqType == SHENG_A80211_IOC_SCAN_REQ_MULTIPLE);
                 if (set && !administrator && !wlanAuthAllowed) result = kIOReturnNotPrivileged;
-                else if (set && reqType == SHENG_A80211_IOC_CIPHER_KEY && sent < length) result = EINVAL;
+                else if (sensitiveSet && sent < length) result = EINVAL;
+                else if (set && !administrator && reqType == SHENG_A80211_IOC_CIPHER_KEY &&
+                         &sheng_wifi_disconnect_gen && openDisconnectGen != sheng_wifi_disconnect_gen()) result = ENOTCONN;
                 else {
                     if (sent < length) memset(input + kDataAt + sent, 0, length - sent);   // what the caller did not send is zero
                     // When boot-arg awdl=1 is active, en0 advertises APPLE80211_CAP_AWDL (bit 32) and
@@ -428,6 +440,7 @@ public:
                 }
             }
         }
+        if (sensitiveSet) scrubBuffer(input, kInputSize);
         IOFreeData(input, kInputSize);
         return result;
     }

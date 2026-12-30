@@ -213,8 +213,8 @@ void buttonsThread(void *, wait_result_t) {
     uint64_t powerHoldUntil = 0, powerHoldDelta = 0;
     nanoseconds_to_absolutetime(420ull * NSEC_PER_MSEC, &powerHoldDelta);
     // loginwindow disables hotkeys while the lock screen is up and ignores the power key event as a locked-screen poweroff.
-    // When the keybag is locked and the panel is still on, sleep on release directly; with the panel off keep the HID path so
-    // the power key wakes the display.
+    // When the keybag is locked and the panel is still on, sleep on release directly; when the panel is already dark,
+    // request user activity directly and suppress HID so it never triggers another sleep (falling back to HID if PM root is unavailable).
     bool physicalPowerDown = false;
     bool lockScreenPowerSleep = false;
     bool powerKeyWakesDisplay = false;
@@ -244,9 +244,11 @@ void buttonsThread(void *, wait_result_t) {
         if (!swallow) {
             if (physicalPowerPressed) {
                 if (displayAlreadyDark()) {
-                    // The panel is already off: this press must wake the display, never enter another sleep.
-                    powerKeyWakesDisplay = true;
-                    if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");
+                    // The panel is already off: request display wake directly; fall back to HID only if PM root is unavailable.
+                    if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+                        powerKeyWakesDisplay = true;
+                        root->requestUserActive(root, "sheng power key");
+                    }
                 } else {
                     bool locked = false;
                     if (&native_aks_keybag_locked_fast) locked = native_aks_keybag_locked_fast() != 0;
