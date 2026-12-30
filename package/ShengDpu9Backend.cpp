@@ -47,9 +47,18 @@ bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));
 bool sheng_display_standby_mmio_enter(void) __attribute__((weak_import));
 void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));
 #if defined(SHENG_DPU9_HOST_TEST)
-static int sheng_display_standby_panel_frc_pre(uint32_t, uint32_t) { return 0; }
-static int sheng_display_standby_panel_frc_post(uint32_t) { return 0; }
-static void sheng_touch_refresh_changed(void) {}
+static int (*gHostFrcPreHook)(uint32_t, uint32_t) = nullptr;
+static int (*gHostFrcPostHook)(uint32_t) = nullptr;
+static void (*gHostTouchRefreshHook)(void) = nullptr;
+static int sheng_display_standby_panel_frc_pre(uint32_t oldHz, uint32_t newHz) {
+    return gHostFrcPreHook ? gHostFrcPreHook(oldHz, newHz) : 0;
+}
+static int sheng_display_standby_panel_frc_post(uint32_t hz) {
+    return gHostFrcPostHook ? gHostFrcPostHook(hz) : 0;
+}
+static void sheng_touch_refresh_changed(void) {
+    if (gHostTouchRefreshHook) gHostTouchRefreshHook();
+}
 #else
 int sheng_display_standby_panel_frc_pre(uint32_t oldHz, uint32_t newHz) __attribute__((weak_import));
 int sheng_display_standby_panel_frc_post(uint32_t hz) __attribute__((weak_import));
@@ -2751,6 +2760,9 @@ static bool dpu9SetRefreshRate(void *ctx, uint32_t hz) {
         st->refreshHz = hz;
         st->refreshFault = false;
     } else {
+        if (!latch.pending && latch.preCalled && latch.preRc == 0) {
+            st->refreshFault = true;
+        }
         ++st->refreshFailures;
     }
     st->refreshLastErr = ok ? 0u : (err ? err : 8u);

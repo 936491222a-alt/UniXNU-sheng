@@ -927,6 +927,34 @@ int main() {
     mock.mdp[sm8550_dpu9::kIntf1Base + kIntfLineCount] = kRefreshFirstLine;
     mock.autoRefresh = true;
     assert(ops->setRefreshRate(ops->context, 144u) && ops->getRefreshRate(ops->context) == 144u);
+    // Verify frc_pre success followed by frame-edge timeout (before latch.pending) sets refreshFault
+    // and causes a subsequent same-Hz recovery call (60 -> 60) to reprogram panel FRC.
+    assert(ops->setRefreshRate(ops->context, 60u) && ops->getRefreshRate(ops->context) == 60u);
+    static unsigned hostPreCalls = 0u, hostPostCalls = 0u, hostTouchCalls = 0u;
+    hostPreCalls = hostPostCalls = hostTouchCalls = 0u;
+    gHostFrcPreHook = [](uint32_t oldHz, uint32_t newHz) -> int {
+        assert(oldHz == 60u && newHz == 144u);
+        ++hostPreCalls;
+        return 0;
+    };
+    gHostFrcPostHook = [](uint32_t hz) -> int {
+        assert(hz == 60u);
+        ++hostPostCalls;
+        return 0;
+    };
+    gHostTouchRefreshHook = []() { ++hostTouchCalls; };
+    mock.autoRefresh = false;
+    assert(!ops->setRefreshRate(ops->context, 144u));
+    assert(hostPreCalls == 1u && hostPostCalls == 0u && hostTouchCalls == 0u);
+    assert(gDpu9.refreshFault && ops->getRefreshRate(ops->context) == 60u);
+    assert(native_dpu9_refresh_diag[3] == 7u);
+    mock.autoRefresh = true;
+    assert(ops->setRefreshRate(ops->context, 60u) && ops->getRefreshRate(ops->context) == 60u);
+    assert(hostPostCalls == 1u && hostTouchCalls == 1u && !gDpu9.refreshFault);
+    gHostFrcPreHook = nullptr;
+    gHostFrcPostHook = nullptr;
+    gHostTouchRefreshHook = nullptr;
+    assert(ops->setRefreshRate(ops->context, 144u) && ops->getRefreshRate(ops->context) == 144u);
     mock.autoRefresh = false;
     assert(!ops->setRefreshRate(ops->context, 75u));
     const uint8_t dcs[2] = {0x51u, 0xffu};
