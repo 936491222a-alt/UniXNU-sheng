@@ -762,12 +762,16 @@ extern "C" int sheng_ext_display_attach(void) {
                 extNub = nullptr;
                 rc = 0;
             } else {
+                bool detachDtHere = false;
                 IOLockLock(dtLock);
                 if (activeExternalStartingDisplay == extDisp) activeExternalStartingDisplay = nullptr;
                 if (activeExternalNub == extNub) {
+                    detachDtHere = activeExternalDtAttached;
                     activeExternalNub = nullptr;
                     activeExternalParent = nullptr;
                     activeExternalDtAttached = false;
+                } else if (!extAttached) {
+                    detachDtHere = extDt;
                 }
                 if (extAttached && (&sheng_ext_display_hw_owned && sheng_ext_display_hw_owned(extDisp))) {
                     activeExternalHwPinned = true;
@@ -777,7 +781,7 @@ extern "C" int sheng_ext_display_attach(void) {
                 IOLockUnlock(dtLock);
                 IOLog("sheng ext: attach failed dt=%u att=%u\n", extDt ? 1u : 0u, extAttached ? 1u : 0u);
                 if (extAttached) extDisp->detach(extNub);
-                if (extDt) extNub->detachFromParent(dtParent, gIODTPlane);
+                if (detachDtHere) extNub->detachFromParent(dtParent, gIODTPlane);
                 extNub->stop(parent);
                 extNub->detach(parent);
                 rc = extDt ? (extAttached ? -6 : -5) : -4;
