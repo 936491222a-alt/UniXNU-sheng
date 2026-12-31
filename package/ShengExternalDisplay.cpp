@@ -301,6 +301,9 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     static constexpr uint8_t kRegDeferred = 0u;
     static constexpr uint8_t kRegPublishing = 1u;
     static constexpr uint8_t kRegDone = 2u;
+    static constexpr uint8_t kSuperStopNone = 0u;
+    static constexpr uint8_t kSuperStopping = 1u;
+    static constexpr uint8_t kSuperStopDone = 2u;
     static constexpr uint8_t kMaxPlugRetryAttempts = 20u;
 
     bool logicalPM;
@@ -308,7 +311,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     uint8_t regState_ = kRegDeferred;
     bool allowServiceRegister_ = false;
     bool stopping_ = false;
-    bool superStopped_ = false;
+    volatile uint8_t superStopState_ = kSuperStopNone;
     bool hwOwned_ = false;
     bool pendingPlugRetry_ = false;
     bool pendingPlugAfterStop_ = false;
@@ -521,9 +524,9 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         return true;
     }
 
-    void releaseDirectSlots() {
+    static void releaseDirectSlotArray(DirectSlot slots[kExtDirectSlots]) {
         for (unsigned k = 0; k < kExtDirectSlots; ++k) {
-            DirectSlot &s = directSlots[k];
+            DirectSlot &s = slots[k];
             if (s.surface) {
                 if (&native_dpu_set_scanout_slot) native_dpu_set_scanout_slot(kExtSmmuSlotBase + k, 0u);
                 if (&native_ufs_dpu_map) native_ufs_dpu_map(kExtSmmuSlotBase + k, nullptr, 0);
@@ -539,6 +542,37 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 s = {};
             }
         }
+    }
+
+    struct PinnedHwReaper {
+        DirectSlot directSlots[kExtDirectSlots];
+        IOBufferMemoryDescriptor *scratchBuf;
+        uint32_t scratchIova;
+        IOService *ownerToken;
+    };
+
+    static void pinnedHwReaperThread(void *arg, wait_result_t) {
+        auto *reaper = static_cast<PinnedHwReaper *>(arg);
+        if (reaper) {
+            for (;;) {
+                if (sheng_dp_dpu_stop() && !sheng_dp_dpu_is_active()) break;
+                IOSleep(50);
+            }
+            releaseDirectSlotArray(reaper->directSlots);
+            if (reaper->scratchIova && &native_ufs_dpu_map) {
+                native_ufs_dpu_map(kExtScratchSlot, nullptr, 0);
+                reaper->scratchIova = 0;
+            }
+            OSSafeReleaseNULL(reaper->scratchBuf);
+            if (&sheng_ext_display_on_stop) sheng_ext_display_on_stop(reaper->ownerToken, false);
+            IOLog("sheng ext: deferred pinned hw reaper completed\n");
+            IOFreeData(reaper, sizeof(PinnedHwReaper));
+        }
+        thread_terminate(current_thread());
+    }
+
+    void releaseDirectSlots() {
+        releaseDirectSlotArray(directSlots);
         shownSlot = -1;
         pendingSlot = -1;
     }
@@ -1525,9 +1559,9 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 public:
     void free() override {
         __atomic_store_n(&stopping_, true, __ATOMIC_RELEASE);
+        if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
         sheng_dp_clear_hotplug_cb(this);
         if (__atomic_load_n(&hwOwned_, __ATOMIC_ACQUIRE)) {
-            if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
             bool dpuStopped = !pendingDpuStop && !sheng_dp_dpu_is_active();
             if (!dpuStopped) {
                 dpuStopped = sheng_dp_dpu_stop() && !sheng_dp_dpu_is_active();
@@ -1543,8 +1577,32 @@ public:
                 __atomic_store_n(&hwOwned_, false, __ATOMIC_RELEASE);
                 if (&sheng_ext_display_on_stop) sheng_ext_display_on_stop(this, false);
             } else {
-                // Hardware still owns DMA4/5 fetch addresses; keep SMMU mappings and backing pinned.
-                IOLog("sheng ext: free with dpu stop pending (retaining pinned backing)\n");
+                // Hardware still owns DMA4/5 fetch addresses; hand off retained backing & pin
+                // ownership to an async reaper thread that retries until DPU stops, then unmaps,
+                // releases backing, and clears the owner pin cleanly.
+                auto *reaper = static_cast<PinnedHwReaper *>(IOMallocData(sizeof(PinnedHwReaper)));
+                bool handoffOk = false;
+                if (reaper) {
+                    bzero(reaper, sizeof(PinnedHwReaper));
+                    for (unsigned k = 0; k < kExtDirectSlots; ++k) {
+                        reaper->directSlots[k] = directSlots[k];
+                    }
+                    reaper->scratchBuf = scratchBuf;
+                    reaper->scratchIova = scratchIova;
+                    reaper->ownerToken = this;
+                    thread_t th = nullptr;
+                    if (kernel_thread_start(&ShengExternalDisplay::pinnedHwReaperThread, reaper, &th) == KERN_SUCCESS) {
+                        if (th) thread_deallocate(th);
+                        handoffOk = true;
+                    } else {
+                        IOFreeData(reaper, sizeof(PinnedHwReaper));
+                    }
+                }
+                if (handoffOk) {
+                    IOLog("sheng ext: free with dpu stop pending (handed off to async reaper)\n");
+                } else {
+                    IOLog("sheng ext: free with dpu stop pending (reaper alloc/start failed; retaining pinned backing)\n");
+                }
                 scratchIova = 0;
                 scratchBuf = nullptr;
                 for (unsigned k = 0; k < kExtDirectSlots; ++k) directSlots[k] = {};
@@ -1583,6 +1641,20 @@ public:
         }
     }
 
+    void ensureSuperStopped(IOService *provider) {
+        uint8_t expected = kSuperStopNone;
+        if (__atomic_compare_exchange_n(&superStopState_, &expected, kSuperStopping, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (logicalPM) { PMstop(); logicalPM = false; }
+            IOMobileFramebufferLegacy::stop(provider);
+            __atomic_store_n(&superStopState_, kSuperStopDone, __ATOMIC_RELEASE);
+            return;
+        }
+        while (__atomic_load_n(&superStopState_, __ATOMIC_ACQUIRE) != kSuperStopDone) {
+            IOSleep(1);
+        }
+    }
+
     bool stopHardwareLocked() {
         if (!__atomic_load_n(&hwOwned_, __ATOMIC_ACQUIRE)) return true;
         if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
@@ -1608,41 +1680,59 @@ public:
     }
 
     void stop(IOService *provider) override {
+        // Retain self and provider across teardown so concurrent start() rollback or
+        // on_stop() releasing global ownership cannot destroy either mid-stop.
+        retain();
+        if (provider) provider->retain();
         __atomic_store_n(&stopping_, true, __ATOMIC_RELEASE);
         bool stopped = true;
         if (IOWorkLoop *loop = getWorkLoop()) {
-            loop->runAction([](OSObject *owner, void *a0, void *a1, void *, void *) -> IOReturn {
+            // Phase 1 (on gate): serialize with start()'s gate block so no new VBlank ISR
+            // callback can be registered after this point, and stop new timer arming.
+            loop->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
                 auto *self = static_cast<ShengExternalDisplay *>(owner);
-                auto *wl = static_cast<IOWorkLoop *>(a0);
-                auto *outStopped = static_cast<bool *>(a1);
+                const bool ownsGlobal = __atomic_load_n(&self->hwOwned_, __ATOMIC_ACQUIRE) &&
+                                        __atomic_load_n(&self->superStopState_, __ATOMIC_ACQUIRE) == kSuperStopNone;
                 self->cancelPlugRetry();
                 self->connected = false;
                 self->activePlugToken_ = 0;
                 self->pendingScratch = false;
-                __atomic_store_n(&native_external_display_active, 0u, __ATOMIC_RELEASE);
-                publishExtConnStat(0u);
+                if (ownsGlobal) {
+                    __atomic_store_n(&native_external_display_active, 0u, __ATOMIC_RELEASE);
+                    publishExtConnStat(0u);
+                }
+                return kIOReturnSuccess;
+            }, this);
+            // Phase 2 (outside gate): mask and drain any in-flight VBlank ISR without
+            // holding the workloop gate (prevents ISR/gate lock-order inversion).
+            if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
+            // Phase 3 (on gate): safely tear down all timers and stop DPU hardware.
+            loop->runAction([](OSObject *owner, void *a0, void *a1, void *, void *) -> IOReturn {
+                auto *self = static_cast<ShengExternalDisplay *>(owner);
+                auto *wl = static_cast<IOWorkLoop *>(a0);
+                auto *outStopped = static_cast<bool *>(a1);
                 self->removeAllTimersLocked(wl);
                 *outStopped = self->stopHardwareLocked();
                 return kIOReturnSuccess;
             }, this, loop, &stopped);
         } else {
+            const bool ownsGlobal = __atomic_load_n(&hwOwned_, __ATOMIC_ACQUIRE) &&
+                                    __atomic_load_n(&superStopState_, __ATOMIC_ACQUIRE) == kSuperStopNone;
             cancelPlugRetry();
             connected = false;
             activePlugToken_ = 0;
             pendingScratch = false;
-            __atomic_store_n(&native_external_display_active, 0u, __ATOMIC_RELEASE);
-            publishExtConnStat(0u);
+            if (ownsGlobal) {
+                __atomic_store_n(&native_external_display_active, 0u, __ATOMIC_RELEASE);
+                publishExtConnStat(0u);
+            }
+            if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
             removeAllTimersLocked(nullptr);
             stopped = stopHardwareLocked();
         }
-        if (!__atomic_exchange_n(&superStopped_, true, __ATOMIC_ACQ_REL)) {
-            if (logicalPM) { PMstop(); logicalPM = false; }
-            IOMobileFramebufferLegacy::stop(provider);
-        }
-        // Retain across on_stop so releasing the global owning reference never destroys `this`
-        // while still inside stop(); the matching release runs as our final action.
-        retain();
+        ensureSuperStopped(provider);
         if (&sheng_ext_display_on_stop) sheng_ext_display_on_stop(this, !stopped);
+        if (provider) provider->release();
         release();
     }
 
@@ -1708,7 +1798,7 @@ public:
 
     bool start(IOService *provider) override {
         __atomic_store_n(&stopping_, false, __ATOMIC_RELEASE);
-        __atomic_store_n(&superStopped_, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&superStopState_, kSuperStopNone, __ATOMIC_RELEASE);
         __atomic_store_n(&allowServiceRegister_, false, __ATOMIC_RELEASE);
         __atomic_store_n(&regState_, kRegDeferred, __ATOMIC_RELEASE);
         __atomic_store_n(&hwOwned_, false, __ATOMIC_RELEASE);
@@ -1741,10 +1831,7 @@ public:
 
         IOWorkLoop *loop = getWorkLoop();
         if (!loop) {
-            if (!__atomic_exchange_n(&superStopped_, true, __ATOMIC_ACQ_REL)) {
-                if (logicalPM) { PMstop(); logicalPM = false; }
-                IOMobileFramebufferLegacy::stop(provider);
-            }
+            ensureSuperStopped(provider);
             return false;
         }
 
@@ -1777,9 +1864,6 @@ public:
                 return kIOReturnSuccess;
             }
             __atomic_store_n(&self->hwOwned_, true, __ATOMIC_RELEASE);
-            if (&sheng_ext_vblank_register) {
-                sheng_ext_vblank_register(&ShengExternalDisplay::extVblankIsr, self);
-            }
             uint32_t alwaysReg = 0;
             if (PE_parse_boot_argn("dp-always-reg", &alwaysReg, sizeof(alwaysReg)) && alwaysReg != 0) {
                 if (self->ensureServiceRegistered(__atomic_load_n(&self->deferredRegOptions_, __ATOMIC_ACQUIRE))) {
@@ -1792,6 +1876,11 @@ public:
                 *outOk = false;
                 return kIOReturnSuccess;
             }
+            // Register VBlank ISR only after passing the final stopping_ check so aborted
+            // start() never has to drain an in-flight ISR while holding the workloop gate.
+            if (&sheng_ext_vblank_register) {
+                sheng_ext_vblank_register(&ShengExternalDisplay::extVblankIsr, self);
+            }
             sheng_dp_set_hotplug_cb_ex(&ShengExternalDisplay::dpHotplugCallback, self,
                                        &ShengExternalDisplay::dpHotplugRetain,
                                        &ShengExternalDisplay::dpHotplugRelease);
@@ -1799,10 +1888,7 @@ public:
             return kIOReturnSuccess;
         }, this, loop, &startOk);
         if (!startOk) {
-            if (!__atomic_exchange_n(&superStopped_, true, __ATOMIC_ACQ_REL)) {
-                if (logicalPM) { PMstop(); logicalPM = false; }
-                IOMobileFramebufferLegacy::stop(provider);
-            }
+            ensureSuperStopped(provider);
             return false;
         }
         IOLog("sheng ext: started pm=%u\n", logicalPM ? 1u : 0u);
