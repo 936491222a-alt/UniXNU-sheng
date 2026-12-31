@@ -285,8 +285,9 @@ def verify_xhci_iso_filter_object(build: str, xhci_abi: dict, expected_kc_sha: s
     _require(vt_sym == iso_flt_sym,
              f'QcomDwc3Xhci vtable slot {iso_flt_slot} symbol {vt_sym} != {iso_flt_sym}')
     _require((vt_word >> 63) and ((vt_word >> 48) & 1) and (((vt_word >> 49) & 3) == 0)
-             and (((vt_word >> 32) & 0xffff) == expected_div),
-             f'QcomDwc3Xhci vtable slot {iso_flt_slot} PAC diversity mismatch')
+             and (((vt_word >> 32) & 0xffff) == expected_div)
+             and ((vt_word & 0xffffffff) == 0),
+             f'QcomDwc3Xhci vtable slot {iso_flt_slot} PAC diversity or addend mismatch (word={vt_word:#x})')
 
     _require(any(n == iso_flt_sym and k == 1 for n, _, k in usb_found),
              f'{iso_flt_sym}: missing undefined external symbol in QcomDwc3.o')
