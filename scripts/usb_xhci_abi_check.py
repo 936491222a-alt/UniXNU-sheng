@@ -242,7 +242,7 @@ public:
  bool start(IOService *) override;
  void stop(IOService *) override;
  bool open(IOService *,IOOptionBits options=0,void *arg=nullptr) override;
- bool close(IOService *,IOOptionBits options=0) override;
+ void close(IOService *,IOOptionBits options=0) override;
  bool handleOpen(IOService *,IOOptionBits,void *) override;
  void handleClose(IOService *,IOOptionBits) override;
  bool handleIsOpen(const IOService *) const override;
