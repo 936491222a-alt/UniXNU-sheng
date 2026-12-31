@@ -28,10 +28,11 @@ extern "C" IOService *native_gop_presenter_create(void);
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter,*activeGOPNub;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-static IOService *activeExternalDisplay, *activeExternalStartingDisplay, *activeExternalNub, *activeExternalParent;
+static IOService *activeExternalDisplay, *activeExternalStartingDisplay, *activeExternalNub, *activeExternalParent, *activeExternalPinnedDisplay;
 static bool activeExternalDtAttached = false;
 static bool activeExternalAttachInProgress = false;
 static bool activeExternalStopRequested = false;
+static bool activeExternalHwPinned = false;
 static IOLock *volatile activeExternalDtLock = nullptr;
 #endif
 // GPU hand-off presenter (fb-gpu=1, phase 4): lives beside the display driver, which offers it frames instead of copying them.
@@ -596,7 +597,27 @@ extern "C" bool sheng_ext_display_publish_dt(void) {
     IOLockUnlock(dtLock);
     return attached;
 }
-extern "C" void sheng_ext_display_on_stop(IOService *disp) {
+extern "C" bool sheng_ext_display_unpublish_dt(IOService *disp) {
+    IOLock *dtLock = __atomic_load_n(&activeExternalDtLock, __ATOMIC_ACQUIRE);
+    if (!dtLock || !disp) return false;
+    IOLockLock(dtLock);
+    const bool match = (activeExternalDisplay == disp || activeExternalStartingDisplay == disp);
+    const bool wasAttached = match && activeExternalDtAttached && activeExternalNub != nullptr;
+    IOService *nub = wasAttached ? activeExternalNub : nullptr;
+    if (nub) nub->retain();
+    if (wasAttached) activeExternalDtAttached = false;
+    IOLockUnlock(dtLock);
+    if (nub) {
+        IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+        if (dtParent) {
+            nub->detachFromParent(dtParent, gIODTPlane);
+            OSSafeReleaseNULL(dtParent);
+        }
+        nub->release();
+    }
+    return true;
+}
+extern "C" void sheng_ext_display_on_stop(IOService *disp, bool hwPinned) {
     IOLock *dtLock = __atomic_load_n(&activeExternalDtLock, __ATOMIC_ACQUIRE);
     if (!dtLock || !disp) return;
     IOService *oldDisp = nullptr;
@@ -611,6 +632,10 @@ extern "C" void sheng_ext_display_on_stop(IOService *disp) {
         oldNub = activeExternalNub;
         if (dtWasAttached && oldNub) oldNub->retain();
         activeExternalDtAttached = false;
+        if (hwPinned) {
+            activeExternalHwPinned = true;
+            activeExternalPinnedDisplay = disp;
+        }
     } else if (activeExternalDisplay == disp) {
         oldDisp = activeExternalDisplay;
         oldNub = activeExternalNub;
@@ -620,6 +645,11 @@ extern "C" void sheng_ext_display_on_stop(IOService *disp) {
         activeExternalNub = nullptr;
         activeExternalParent = nullptr;
         activeExternalDtAttached = false;
+        activeExternalHwPinned = hwPinned;
+        activeExternalPinnedDisplay = hwPinned ? disp : nullptr;
+    } else if (!hwPinned && activeExternalHwPinned && activeExternalPinnedDisplay == disp) {
+        activeExternalHwPinned = false;
+        activeExternalPinnedDisplay = nullptr;
     }
     IOLockUnlock(dtLock);
     if (dtWasAttached && oldNub) {
@@ -657,6 +687,10 @@ extern "C" int sheng_ext_display_attach(void) {
         }
     }
     IOLockLock(dtLock);
+    if (activeExternalHwPinned) {
+        IOLockUnlock(dtLock);
+        return -8;
+    }
     const bool skipAttach = (activeExternalDisplay != nullptr) || activeExternalAttachInProgress;
     if (!skipAttach) activeExternalAttachInProgress = true;
     IOLockUnlock(dtLock);
@@ -756,7 +790,8 @@ extern "C" int sheng_ext_display_attach(void) {
 }
 #else
 extern "C" bool sheng_ext_display_publish_dt(void) { return false; }
-extern "C" void sheng_ext_display_on_stop(IOService *) {}
+extern "C" bool sheng_ext_display_unpublish_dt(IOService *) { return false; }
+extern "C" void sheng_ext_display_on_stop(IOService *, bool) {}
 extern "C" int sheng_ext_display_attach(void) { return -1; }
 #endif
 // IOKit's busy services while the registry is not quiet: the network configuration names interfaces only once IOKit is quiet (or after its

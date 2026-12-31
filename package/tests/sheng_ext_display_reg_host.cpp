@@ -225,6 +225,10 @@ static bool gFailPageListAlloc = false;
 static bool gStopDuringStart = false;
 static bool gDpStopPending = false;
 static bool gDpIsReadyNow = true;
+static bool gClocksReadyNow = true;
+static bool gSinkPowerSucceeds = true;
+static std::atomic<bool> gGlobalDpuRunning{false};
+static std::atomic<bool> gGlobalVblankRegistered{false};
 static uint64_t gCurrentHotplugToken = 1u;
 static IOOptionBits gSuperRegOptions = 0x5au;
 static std::atomic<bool> gDpReadyAtBoot{false};
@@ -232,6 +236,13 @@ static std::atomic<void *> gHotplugCbCtx{nullptr};
 static std::atomic<unsigned> gHotplugNotifies{0};
 
 static bool sheng_dp_is_ready() { return gDpIsReadyNow; }
+static bool sheng_dp_dpu_is_active() { return gGlobalDpuRunning.load(std::memory_order_acquire); }
+static bool sheng_dp_dpu_stop() {
+    if (gDpStopPending) return false;
+    gGlobalDpuRunning.store(false, std::memory_order_release);
+    return true;
+}
+static bool sheng_dp_set_sink_power(bool on) { return !on || gSinkPowerSucceeds; }
 static uint64_t sheng_dp_hotplug_token(void *, bool plug) { return plug ? gCurrentHotplugToken : (gCurrentHotplugToken + 1u); }
 static bool sheng_dp_hotplug_current(void *, bool plug, uint64_t tok) {
     return plug && tok != 0u && tok == gCurrentHotplugToken;
@@ -259,11 +270,13 @@ static IOService *activeExternalParent = nullptr;
 static bool activeExternalDtAttached = false;
 static bool activeExternalAttachInProgress = false;
 static bool activeExternalStopRequested = false;
+static bool activeExternalHwPinned = false;
 static IOLock *volatile activeExternalDtLock = nullptr;
 
 bool sheng_ext_display_is_registered(IOService *disp);
 bool sheng_ext_display_publish_dt(void);
-void sheng_ext_display_on_stop(IOService *disp);
+bool sheng_ext_display_unpublish_dt(IOService *disp);
+void sheng_ext_display_on_stop(IOService *disp, bool hwPinned);
 
 class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     static constexpr uint8_t kRegDeferred = 0u;
@@ -276,10 +289,12 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     uint8_t regState_ = kRegDeferred;
     bool allowServiceRegister_ = false;
     bool stopping_ = false;
+    bool hwOwned_ = false;
     bool pendingPlugRetry_ = false;
     bool pendingPlugAfterStop_ = false;
-    bool plugInterruptedBySleep_ = false;
+    bool pendingWake_ = false;
     uint8_t plugRetryAttempts_ = 0;
+    uint8_t wakeRetryAttempts_ = 0;
     uint64_t pendingPlugToken_ = 0;
     uint64_t activePlugToken_ = 0;
     IOOptionBits deferredRegOptions_ = 0;
@@ -293,6 +308,13 @@ public:
 
     void free() override {
         __atomic_store_n(&stopping_, true, __ATOMIC_RELEASE);
+        if (hwOwned_) {
+            gGlobalVblankRegistered.store(false, std::memory_order_release);
+            if (sheng_dp_dpu_stop() && !sheng_dp_dpu_is_active()) {
+                hwOwned_ = false;
+                sheng_ext_display_on_stop(this, false);
+            }
+        }
         delete[] pageList;
         pageList = nullptr;
         IOMobileFramebufferLegacy::free();
@@ -312,6 +334,16 @@ public:
         return pendingPlugAfterStop_;
     }
 
+    bool isPendingWake() {
+        std::lock_guard<std::mutex> g(workloopMu_);
+        return pendingWake_;
+    }
+
+    uint8_t plugRetryCount() {
+        std::lock_guard<std::mutex> g(workloopMu_);
+        return plugRetryAttempts_;
+    }
+
     bool isConnected() {
         std::lock_guard<std::mutex> g(workloopMu_);
         return connected;
@@ -320,12 +352,27 @@ public:
     void cancelPlugRetry() {
         pendingPlugRetry_ = false;
         pendingPlugAfterStop_ = false;
+        pendingWake_ = false;
         plugRetryAttempts_ = 0;
+        wakeRetryAttempts_ = 0;
         pendingPlugToken_ = 0;
+    }
+
+    void deferPlugUntilDpuStop(uint64_t token) {
+        if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE)) return;
+        if (token != 0u && token != pendingPlugToken_) {
+            plugRetryAttempts_ = 0;
+        }
+        pendingPlugAfterStop_ = true;
+        pendingPlugRetry_ = false;
+        pendingPlugToken_ = token;
     }
 
     void schedulePlugRetry(uint64_t token) {
         if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE)) return;
+        if (token != 0u && token != pendingPlugToken_) {
+            plugRetryAttempts_ = 0;
+        }
         if (plugRetryAttempts_ >= kMaxPlugRetryAttempts) {
             pendingPlugRetry_ = false;
             pendingPlugToken_ = 0;
@@ -339,27 +386,39 @@ public:
     void stop(IOService *provider) override {
         retain();
         __atomic_store_n(&stopping_, true, __ATOMIC_RELEASE);
-        gHotplugCbCtx.store(nullptr, std::memory_order_release);
         {
             std::lock_guard<std::mutex> g(workloopMu_);
-            plugInterruptedBySleep_ = false;
+            gGlobalVblankRegistered.store(false, std::memory_order_release);
+            gHotplugCbCtx.store(nullptr, std::memory_order_release);
             cancelPlugRetry();
             connected = false;
             activePlugToken_ = 0;
         }
+        bool stopped = true;
+        if (hwOwned_) {
+            stopped = sheng_dp_dpu_stop() && !sheng_dp_dpu_is_active();
+            if (stopped) hwOwned_ = false;
+        }
         IOMobileFramebufferLegacy::stop(provider);
-        sheng_ext_display_on_stop(this);
+        sheng_ext_display_on_stop(this, !stopped);
         release();
     }
 
-    bool ensureServiceRegistered(IOOptionBits options = 0) {
+    bool ensureServiceRegistered(IOOptionBits options = 0, uint64_t token = 0) {
         if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE)) return false;
+        if (token != 0u && !sheng_dp_hotplug_current(this, true, token)) return false;
         uint8_t expected = kRegDeferred;
         if (!__atomic_compare_exchange_n(&regState_, &expected, kRegPublishing, false,
                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             return expected == kRegDone;
         }
         if (!sheng_ext_display_publish_dt()) {
+            __atomic_store_n(&regState_, kRegDeferred, __ATOMIC_RELEASE);
+            return false;
+        }
+        if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) ||
+            (token != 0u && !sheng_dp_hotplug_current(this, true, token))) {
+            sheng_ext_display_unpublish_dt(this);
             __atomic_store_n(&regState_, kRegDeferred, __ATOMIC_RELEASE);
             return false;
         }
@@ -370,7 +429,7 @@ public:
 
     void stopRetryFired() {
         std::lock_guard<std::mutex> g(workloopMu_);
-        if (gDpStopPending) return;
+        if (!sheng_dp_dpu_stop() || sheng_dp_dpu_is_active()) return;
         if ((pendingPlugRetry_ || pendingPlugAfterStop_) &&
             !__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) && !connected) {
             const uint64_t tok = pendingPlugToken_;
@@ -386,6 +445,22 @@ public:
     void plugRetryFired() {
         std::lock_guard<std::mutex> g(workloopMu_);
         if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE)) return;
+        if (pendingWake_) {
+            if (!connected) {
+                pendingWake_ = false;
+                wakeRetryAttempts_ = 0;
+            } else if (gClocksReadyNow && sheng_dp_set_sink_power(true)) {
+                pendingWake_ = false;
+                wakeRetryAttempts_ = 0;
+                return;
+            } else if (wakeRetryAttempts_ < kMaxPlugRetryAttempts) {
+                ++wakeRetryAttempts_;
+                return;
+            } else {
+                pendingWake_ = false;
+                return;
+            }
+        }
         if (!pendingPlugRetry_ || connected) return;
         const uint64_t tok = pendingPlugToken_;
         if (!sheng_dp_is_ready() || (tok != 0u && !sheng_dp_hotplug_current(this, true, tok))) {
@@ -398,8 +473,18 @@ public:
     void setPowerStateMock(unsigned long ordinal) {
         std::lock_guard<std::mutex> g(workloopMu_);
         if (ordinal == 0) {
+            pendingWake_ = false;
+            wakeRetryAttempts_ = 0;
             cancelPlugRetry();
-        } else if (!connected && !__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) && sheng_dp_is_ready()) {
+        } else if (connected) {
+            if (gClocksReadyNow && sheng_dp_set_sink_power(true)) {
+                pendingWake_ = false;
+                wakeRetryAttempts_ = 0;
+            } else if (!__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE)) {
+                pendingWake_ = true;
+                wakeRetryAttempts_ = 0;
+            }
+        } else if (!__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) && sheng_dp_is_ready()) {
             const uint64_t tok = sheng_dp_hotplug_token(this, true);
             if (tok && sheng_dp_hotplug_current(this, true, tok)) {
                 handleHotplugOnGateLocked(true, tok);
@@ -424,30 +509,33 @@ public:
                 activePlugToken_ = 0;
             }
             if (gDpStopPending) {
-                pendingPlugAfterStop_ = true;
-                pendingPlugToken_ = token;
+                deferPlugUntilDpuStop(token);
                 return;
             }
-            pendingPlugAfterStop_ = false;
             if (token != 0u && !sheng_dp_hotplug_current(this, true, token)) {
                 cancelPlugRetry();
                 return;
             }
-            if (!ensureServiceRegistered(__atomic_load_n(&deferredRegOptions_, __ATOMIC_ACQUIRE))) {
-                schedulePlugRetry(token);
+            gGlobalDpuRunning.store(true, std::memory_order_release);
+            if (!ensureServiceRegistered(__atomic_load_n(&deferredRegOptions_, __ATOMIC_ACQUIRE), token)) {
+                (void)sheng_dp_dpu_stop();
+                if (token == 0u || sheng_dp_hotplug_current(this, true, token)) {
+                    schedulePlugRetry(token);
+                } else {
+                    cancelPlugRetry();
+                }
                 return;
             }
             __atomic_store_n(&allowServiceRegister_, true, __ATOMIC_RELEASE);
             connected = true;
             activePlugToken_ = token;
-            plugInterruptedBySleep_ = false;
             cancelPlugRetry();
             gHotplugNotifies.fetch_add(1, std::memory_order_acq_rel);
         } else {
-            plugInterruptedBySleep_ = false;
             cancelPlugRetry();
             connected = false;
             activePlugToken_ = 0;
+            (void)sheng_dp_dpu_stop();
         }
     }
 
@@ -455,25 +543,49 @@ public:
         __atomic_store_n(&stopping_, false, __ATOMIC_RELEASE);
         __atomic_store_n(&allowServiceRegister_, false, __ATOMIC_RELEASE);
         __atomic_store_n(&regState_, kRegDeferred, __ATOMIC_RELEASE);
+        hwOwned_ = true;
 
         pageList = gFailPageListAlloc ? nullptr : new uint64_t[16];
-        if (!pageList) return false;
+        if (!pageList) { hwOwned_ = false; return false; }
         if (!IOMobileFramebufferLegacy::start(provider)) {
+            delete[] pageList;
+            pageList = nullptr;
+            hwOwned_ = false;
+            return false;
+        }
+        bool stoppedMidStart = false;
+        {
+            std::lock_guard<std::mutex> g(workloopMu_);
+            if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE)) {
+                stoppedMidStart = true;
+            } else {
+                gGlobalVblankRegistered.store(true, std::memory_order_release);
+                uint32_t alwaysReg = 0;
+                if (PE_parse_boot_argn("dp-always-reg", &alwaysReg, sizeof(alwaysReg)) && alwaysReg != 0) {
+                    if (ensureServiceRegistered(__atomic_load_n(&deferredRegOptions_, __ATOMIC_ACQUIRE))) {
+                        __atomic_store_n(&allowServiceRegister_, true, __ATOMIC_RELEASE);
+                    }
+                }
+                if (gStopDuringStart) {
+                    __atomic_store_n(&stopping_, true, __ATOMIC_RELEASE);
+                }
+                if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE)) {
+                    gGlobalVblankRegistered.store(false, std::memory_order_release);
+                    stoppedMidStart = true;
+                } else {
+                    gHotplugCbCtx.store(this, std::memory_order_release);
+                }
+            }
+        }
+        if (stoppedMidStart) {
+            if (hwOwned_ && sheng_dp_dpu_stop() && !sheng_dp_dpu_is_active()) {
+                hwOwned_ = false;
+            }
+            IOMobileFramebufferLegacy::stop(provider);
             delete[] pageList;
             pageList = nullptr;
             return false;
         }
-        uint32_t alwaysReg = 0;
-        if (PE_parse_boot_argn("dp-always-reg", &alwaysReg, sizeof(alwaysReg)) && alwaysReg != 0) {
-            if (ensureServiceRegistered(__atomic_load_n(&deferredRegOptions_, __ATOMIC_ACQUIRE))) {
-                __atomic_store_n(&allowServiceRegister_, true, __ATOMIC_RELEASE);
-            }
-        }
-        if (gStopDuringStart) {
-            stop(provider);
-            return true;
-        }
-        gHotplugCbCtx.store(this, std::memory_order_release);
         if (gDpReadyAtBoot.load(std::memory_order_acquire)) {
             handleHotplugOnGate(true, gCurrentHotplugToken);
         }
@@ -517,7 +629,28 @@ bool sheng_ext_display_publish_dt(void) {
     return attached;
 }
 
-void sheng_ext_display_on_stop(IOService *disp) {
+bool sheng_ext_display_unpublish_dt(IOService *disp) {
+    IOLock *dtLock = __atomic_load_n(&activeExternalDtLock, __ATOMIC_ACQUIRE);
+    if (!dtLock || !disp) return false;
+    IOLockLock(dtLock);
+    const bool match = (activeExternalDisplay == disp || activeExternalStartingDisplay == disp);
+    const bool wasAttached = match && activeExternalDtAttached && activeExternalNub != nullptr;
+    IOService *nub = wasAttached ? activeExternalNub : nullptr;
+    if (nub) nub->retain();
+    if (wasAttached) activeExternalDtAttached = false;
+    IOLockUnlock(dtLock);
+    if (nub) {
+        IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+        if (dtParent) {
+            nub->detachFromParent(dtParent, gIODTPlane);
+            OSSafeReleaseNULL(dtParent);
+        }
+        nub->release();
+    }
+    return true;
+}
+
+void sheng_ext_display_on_stop(IOService *disp, bool hwPinned) {
     IOLock *dtLock = __atomic_load_n(&activeExternalDtLock, __ATOMIC_ACQUIRE);
     if (!dtLock || !disp) return;
     IOService *oldDisp = nullptr;
@@ -530,7 +663,9 @@ void sheng_ext_display_on_stop(IOService *disp) {
         activeExternalStartingDisplay = nullptr;
         dtWasAttached = activeExternalDtAttached;
         oldNub = activeExternalNub;
+        if (dtWasAttached && oldNub) oldNub->retain();
         activeExternalDtAttached = false;
+        if (hwPinned) activeExternalHwPinned = true;
     } else if (activeExternalDisplay == disp) {
         oldDisp = activeExternalDisplay;
         oldNub = activeExternalNub;
@@ -540,6 +675,9 @@ void sheng_ext_display_on_stop(IOService *disp) {
         activeExternalNub = nullptr;
         activeExternalParent = nullptr;
         activeExternalDtAttached = false;
+        activeExternalHwPinned = hwPinned;
+    } else if (!hwPinned && activeExternalDisplay == nullptr && activeExternalStartingDisplay == nullptr) {
+        activeExternalHwPinned = false;
     }
     IOLockUnlock(dtLock);
     if (dtWasAttached && oldNub) {
@@ -557,6 +695,8 @@ void sheng_ext_display_on_stop(IOService *disp) {
         }
         OSSafeReleaseNULL(oldDisp);
         OSSafeReleaseNULL(oldNub);
+    } else if (dtWasAttached && oldNub) {
+        oldNub->release();
     }
 }
 
@@ -575,6 +715,10 @@ int sheng_ext_display_attach(void) {
         }
     }
     IOLockLock(dtLock);
+    if (activeExternalHwPinned) {
+        IOLockUnlock(dtLock);
+        return -8;
+    }
     const bool skipAttach = (activeExternalDisplay != nullptr) || activeExternalAttachInProgress;
     if (!skipAttach) activeExternalAttachInProgress = true;
     IOLockUnlock(dtLock);
@@ -686,6 +830,10 @@ struct HarnessFixture {
         gStopDuringStart = false;
         gDpStopPending = false;
         gDpIsReadyNow = true;
+        gClocksReadyNow = true;
+        gSinkPowerSucceeds = true;
+        gGlobalDpuRunning.store(false, std::memory_order_release);
+        gGlobalVblankRegistered.store(false, std::memory_order_release);
         gCurrentHotplugToken = 1u;
         gFailDtPublish.store(false, std::memory_order_release);
         gFailLockAlloc.store(false, std::memory_order_release);
@@ -723,6 +871,7 @@ struct HarnessFixture {
         activeExternalDtAttached = false;
         activeExternalAttachInProgress = false;
         activeExternalStopRequested = false;
+        activeExternalHwPinned = false;
         builtinNub->detachFromParent(armIo, gIODTPlane);
         OSSafeReleaseNULL(builtinNub);
         gArmIoDtNode = nullptr;
@@ -923,7 +1072,7 @@ static void testStopLifecycleAndLockFailure() {
         CHECK(gLiveObjects.load() == baseLiveInFx);
     }
 
-    // 4. Stop triggered mid-start() before attach commits rolls back cleanly (A11).
+    // 4. Stop triggered mid-start() never installs hotplug/vblank callbacks and rolls back cleanly (A10-R/A11).
     {
         HarnessFixture fx;
         const unsigned baseLiveInFx = gLiveObjects.load();
@@ -931,11 +1080,12 @@ static void testStopLifecycleAndLockFailure() {
         gStopDuringStart = true;
         CHECK(sheng_ext_display_attach() == -6);
         CHECK(activeExternalDisplay == nullptr && activeExternalNub == nullptr);
+        CHECK(!gHotplugCbCtx.load() && !gGlobalVblankRegistered.load());
         CHECK(!hasDispext0InDt() && countRefFb() == 1u);
         CHECK(gLiveObjects.load() == baseLiveInFx);
     }
 
-    // 5. Delayed DPU stop >20 ticks + sleep/wake + stale token rejection (A06/A07/A08/A14).
+    // 5. Delayed DPU stop >20 ticks recovers without resetting ordinary retry budget (A06-R).
     {
         HarnessFixture fx;
         CHECK(sheng_ext_display_attach() == 0);
@@ -946,22 +1096,10 @@ static void testStopLifecycleAndLockFailure() {
         for (unsigned i = 0; i < 35u; ++i) {
             ext->stopRetryFired();
         }
-        CHECK(ext->isPendingPlugAfterStop() && !ext->isConnected());
+        CHECK(ext->isPendingPlugAfterStop() && !ext->isConnected() && ext->plugRetryCount() == 0u);
         gDpStopPending = false;
         ext->stopRetryFired();
         CHECK(ext->isConnected() && !ext->isPendingPlugAfterStop());
-
-        // Sleep interrupts retry, wake recovers without replug (A07).
-        ext->handleHotplugOnGate(false, gCurrentHotplugToken + 1u);
-        ++gCurrentHotplugToken;
-        gFailDtPublish.store(true, std::memory_order_release);
-        ext->handleHotplugOnGate(true, gCurrentHotplugToken);
-        CHECK(!ext->isConnected() && ext->isPendingPlugRetry());
-        ext->setPowerStateMock(0);
-        CHECK(!ext->isPendingPlugRetry());
-        gFailDtPublish.store(false, std::memory_order_release);
-        ext->setPowerStateMock(1);
-        CHECK(ext->isConnected());
 
         // Stale token is rejected (A08).
         ext->handleHotplugOnGate(false, gCurrentHotplugToken + 1u);
@@ -969,6 +1107,82 @@ static void testStopLifecycleAndLockFailure() {
         gCurrentHotplugToken += 2u;
         ext->handleHotplugOnGate(true, staleTok);
         CHECK(!ext->isConnected());
+    }
+
+    // 5b. Sleep/wake on a fresh deferred instance recovers on wake (A14-R).
+    {
+        HarnessFixture fx;
+        CHECK(sheng_ext_display_attach() == 0);
+        auto *ext = static_cast<ShengExternalDisplay *>(activeExternalDisplay);
+
+        gFailDtPublish.store(true, std::memory_order_release);
+        ext->handleHotplugOnGate(true, gCurrentHotplugToken);
+        CHECK(!ext->isConnected() && ext->isPendingPlugRetry());
+
+        ext->setPowerStateMock(0);
+        CHECK(!ext->isPendingPlugRetry());
+
+        gFailDtPublish.store(false, std::memory_order_release);
+        ext->setPowerStateMock(1);
+        CHECK(ext->isConnected());
+    }
+
+    // 5c. Connected wake while clocks not ready arms pendingWake_ and recovers on retry (A07-R).
+    {
+        HarnessFixture fx;
+        CHECK(sheng_ext_display_attach() == 0);
+        auto *ext = static_cast<ShengExternalDisplay *>(activeExternalDisplay);
+        ext->handleHotplugOnGate(true, gCurrentHotplugToken);
+        CHECK(ext->isConnected());
+
+        ext->setPowerStateMock(0);
+        gClocksReadyNow = false;
+        ext->setPowerStateMock(1);
+        CHECK(ext->isPendingWake());
+        gClocksReadyNow = true;
+        ext->plugRetryFired();
+        CHECK(!ext->isPendingWake());
+    }
+
+    // 5d. Delayed free() of stopped instance A cannot stop new instance B's DPU/vblank (A18).
+    {
+        HarnessFixture fx;
+        const unsigned baseLiveInFx = gLiveObjects.load();
+        CHECK(sheng_ext_display_attach() == 0);
+        auto *extA = static_cast<ShengExternalDisplay *>(activeExternalDisplay);
+        IOService *nubA = activeExternalNub;
+        extA->handleHotplugOnGate(true, gCurrentHotplugToken);
+        extA->retain();
+        extA->stop(nubA);
+        CHECK(!gGlobalDpuRunning.load() && !gGlobalVblankRegistered.load());
+
+        // Attach and start instance B while A is still retained.
+        ++gCurrentHotplugToken;
+        CHECK(sheng_ext_display_attach() == 0);
+        auto *extB = static_cast<ShengExternalDisplay *>(activeExternalDisplay);
+        extB->handleHotplugOnGate(true, gCurrentHotplugToken);
+        CHECK(gGlobalDpuRunning.load() && gGlobalVblankRegistered.load());
+
+        // Now release A's last ref so extA->free() executes: B must stay live!
+        extA->release();
+        CHECK(gGlobalDpuRunning.load() && gGlobalVblankRegistered.load());
+        extB->stop(activeExternalNub);
+        CHECK(gLiveObjects.load() == baseLiveInFx);
+    }
+
+    // 5e. stop() with pinned DPU blocks new attach until free() stops DPU (A18).
+    {
+        HarnessFixture fx;
+        CHECK(sheng_ext_display_attach() == 0);
+        auto *extA = static_cast<ShengExternalDisplay *>(activeExternalDisplay);
+        extA->handleHotplugOnGate(true, gCurrentHotplugToken);
+        extA->retain();
+        gDpStopPending = true;
+        extA->stop(activeExternalNub);
+        CHECK(sheng_ext_display_attach() == -8);
+        gDpStopPending = false;
+        extA->release();
+        CHECK(sheng_ext_display_attach() == 0);
     }
 }
 
