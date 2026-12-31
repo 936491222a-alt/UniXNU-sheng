@@ -347,7 +347,31 @@ extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
 extern volatile int32_t native_charge_thermal_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charge_hyst_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_charge_hyst_seq __attribute__((weak_import));
 extern volatile uint32_t native_usb_stats[54] __attribute__((weak_import));
+
+static int read_charge_hyst_snapshot(int32_t out[16], uint32_t *seq_out) {
+  if (!&native_charge_hyst_stats) return 0;
+  if (&native_charge_hyst_seq) {
+    for (unsigned attempt = 0; attempt < 8u; ++attempt) {
+      const uint32_t s1 = __atomic_load_n(&native_charge_hyst_seq, __ATOMIC_ACQUIRE);
+      if (s1 & 1u) continue;
+      for (unsigned i = 0; i < 16u; ++i)
+        out[i] = __atomic_load_n(&native_charge_hyst_stats[i], __ATOMIC_RELAXED);
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      const uint32_t s2 = __atomic_load_n(&native_charge_hyst_seq, __ATOMIC_RELAXED);
+      if (s1 == s2) {
+        if (seq_out) *seq_out = s1;
+        return 1;
+      }
+    }
+    return -1;
+  }
+  for (unsigned i = 0; i < 16u; ++i)
+    out[i] = __atomic_load_n(&native_charge_hyst_stats[i], __ATOMIC_RELAXED);
+  if (seq_out) *seq_out = 2u;
+  return 1;
+}
 static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   char text[2048];
@@ -405,12 +429,14 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
   if (&native_charge_hyst_stats) {
-    static const char f_ch[] BDE_DC =
-      "charge-hyst: active=%d st=%d target=%d/%d cmd=%d full1=%d pct=%d cd=%d in=%d out=%d trips=%d fs=%d sag=%d inv=%d\n";
-    const volatile int32_t *h = native_charge_hyst_stats;
-    int n = snprintf(text + at, sizeof text - at, f_ch,
-                     h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13]);
-    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    int32_t h[16];
+    if (read_charge_hyst_snapshot(h, NULL) > 0) {
+      static const char f_ch[] BDE_DC =
+        "charge-hyst: active=%d st=%d target=%d/%d cmd=%d full1=%d pct=%d cd=%d in=%d out=%d trips=%d fs=%d sag=%d inv=%d\n";
+      int n = snprintf(text + at, sizeof text - at, f_ch,
+                       h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13]);
+      if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    }
   }
   if (&native_usb_stats) {
     static const char f_usb[] BDE_DC =
@@ -992,10 +1018,13 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_full_once, CTLTYPE_INT | CTLFLAG_RW |
 static int unixnu_charge_hyst_status SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (!&native_charge_hyst_stats) return ENOTSUP;
-  const volatile int32_t *h = native_charge_hyst_stats;
+  int32_t h[16];
+  uint32_t seqPublished = 0u;
+  const int snapRc = read_charge_hyst_snapshot(h, &seqPublished);
+  if (snapRc < 0) return EAGAIN;
   const uint32_t legacyReqs = &sheng_charge_hyst_legacy_reqs
                               ? __atomic_load_n(&sheng_charge_hyst_legacy_reqs, __ATOMIC_RELAXED) : 0u;
-  static const char kStates[6][12] BDE_DC = {"off", "charging", "bypass", "full-once", "cooldown", "failsafe"};
+  static const char kStates[7][12] BDE_DC = {"off", "charging", "bypass", "full-once", "cooldown", "failsafe", "init"};
   static const char kInit[] BDE_DC = "init";
   static const char kUnknown[] BDE_DC = "unknown";
   static const char kPlanB[] BDE_DC = "B";
@@ -1004,16 +1033,21 @@ static int unixnu_charge_hyst_status SYSCTL_HANDLER_ARGS {
   static const char kOwnerLegacy[] BDE_DC = "legacy";
   const uint32_t cfgTarget = sheng_power_read_charge_hyst_target();
   const uint32_t cfgBand = sheng_power_read_charge_hyst_band();
-  const bool earlyInit = (h[0] == 0 && h[2] == 0 && cfgTarget != 0u);
+  const bool earlyInit = (seqPublished == 0u && cfgTarget != 0u);
   const int32_t active = earlyInit ? 1 : h[0];
   const int32_t stIdx = h[1];
-  const char *stName = earlyInit ? kInit : ((stIdx >= 0 && stIdx < 6) ? kStates[stIdx] : kUnknown);
+  const char *stName = earlyInit ? kInit : ((stIdx >= 0 && stIdx < 7) ? kStates[stIdx] : kUnknown);
   const int32_t target = earlyInit ? (int32_t)cfgTarget : h[2];
   const int32_t band = earlyInit ? (int32_t)cfgBand : h[14];
   const int32_t exitPct = earlyInit
       ? (int32_t)((cfgTarget > cfgBand + SHENG_CHARGE_LIMIT_MIN) ? (cfgTarget - cfgBand) : SHENG_CHARGE_LIMIT_MIN)
       : h[3];
   const int32_t pct = earlyInit ? -1 : h[6];
+  const int32_t cmd = earlyInit ? 0 : h[4];
+  const int32_t fullOnce = earlyInit ? (int32_t)(sheng_power_read_charge_full_once() != 0u ? 1u : 0u) : h[5];
+  const int32_t trips = earlyInit ? 0 : h[10];
+  const int32_t fs = earlyInit ? 0 : h[11];
+  const int32_t cd = earlyInit ? 0 : h[7];
   char text[256];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
@@ -1021,7 +1055,7 @@ static int unixnu_charge_hyst_status SYSCTL_HANDLER_ARGS {
       "plan=%s active=%d owner=%s state=%s target=%d exit=%d band=%d cmd=%d full_once=%d pct=%d trips=%d fs=%d cooldown_s=%d legacy_req=%u\n";
   const int n = snprintf(text, sizeof text, f_hs,
                          active ? kPlanB : kPlanOff, active, active ? kOwnerKernel : kOwnerLegacy, stName,
-                         target, exitPct, band, h[4], h[5], pct, h[10], h[11], h[7], legacyReqs);
+                         target, exitPct, band, cmd, fullOnce, pct, trips, fs, cd, legacyReqs);
 #pragma clang diagnostic pop
   if (n <= 0) return ENOTSUP;
   const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;

@@ -342,48 +342,6 @@ static void test_pd_vbus_and_ucsi_guardrail(void) {
   in.cycle_seq = 8u; in.now_ms = 80000u; in.usb_mv = 4620;
   sheng_charge_hyst_step(&st, &in, &out);
   CHECK(out.state == SHENG_CH_STATE_COOLDOWN && st.guardrail_trips == 1u);
-
-  /* High-16-bit error counter (QcomDwc3 native_usb_stats[43] = chg | (errors << 16)) must NOT false-trip bypass,
-   * and 16-bit wraparound (0xfffe -> 0x0002 -> delta 4) must stay in bypass while delta 12 still trips cooldown. */
-  sheng_charge_hyst_init(&st);
-  in = make_in(82, 1u, 1u, 10000u);
-  in.ucsi_chg = 0x00010064u; /* errors=1, chg=100 */
-  sheng_charge_hyst_step(&st, &in, &out);
-  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.ucsi_prev == 0x0064u && st.guardrail_trips == 0u);
-
-  in.cycle_seq = 2u; in.now_ms = 20000u;
-  in.ucsi_chg = 0x00050064u; /* errors 1 -> 5, chg unchanged (delta=0) */
-  sheng_charge_hyst_step(&st, &in, &out);
-  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.ucsi_prev == 0x0064u && st.guardrail_trips == 0u);
-
-  in.cycle_seq = 3u; in.now_ms = 30000u;
-  in.ucsi_chg = 0x00ff0068u; /* errors 5 -> 255, chg +4 (< 12) */
-  sheng_charge_hyst_step(&st, &in, &out);
-  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.ucsi_prev == 0x0068u && st.guardrail_trips == 0u);
-
-  /* 16-bit wraparound: 0xfffe -> 0x0002 has unsigned 16-bit delta 4 (< 12) -> stay in bypass. */
-  sheng_charge_hyst_init(&st);
-  in = make_in(82, 1u, 1u, 10000u);
-  in.ucsi_chg = 0x0003fffeu;
-  sheng_charge_hyst_step(&st, &in, &out);
-  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.ucsi_prev == 0xfffeu);
-
-  in.cycle_seq = 2u; in.now_ms = 20000u;
-  in.ucsi_chg = 0x00040002u; /* delta = (0x0002 - 0xfffe) & 0xffff = 4 */
-  sheng_charge_hyst_step(&st, &in, &out);
-  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.ucsi_prev == 0x0002u && st.guardrail_trips == 0u);
-
-  /* 16-bit wraparound storm: 0xfffa -> 0x0006 has unsigned 16-bit delta 12 -> trips cooldown. */
-  sheng_charge_hyst_init(&st);
-  in = make_in(82, 1u, 1u, 10000u);
-  in.ucsi_chg = 0x0000fffau;
-  sheng_charge_hyst_step(&st, &in, &out);
-  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.ucsi_prev == 0xfffau);
-
-  in.cycle_seq = 2u; in.now_ms = 20000u;
-  in.ucsi_chg = 0x00010006u; /* delta = (0x0006 - 0xfffa) & 0xffff = 12 */
-  sheng_charge_hyst_step(&st, &in, &out);
-  CHECK(out.state == SHENG_CH_STATE_COOLDOWN && out.cmd_limit_pct == 0u && st.guardrail_trips == 1u);
 }
 
 /* 6. Sensor anomalies, ADSP fault, missing battery, and freeze temp fail-safes. */
@@ -551,6 +509,126 @@ static void test_battmgr_end_to_end_coupling(void) {
   CHECK(bm.suspend_wanted == 0 && bm.smart_chg_clear_stage == 1);
 }
 
+/* 9. Regression for native_usb_stats[43] = changes | (errors << 16):
+ *    - high-16-bit error count bumps must NOT trip UCSI storm cooldown;
+ *    - 16-bit wraparound 0xfffe -> 0x0002 (delta=4 < 12) must NOT false-trip;
+ *    - 16-bit wraparound 0xfff8 -> 0x0006 (delta=14 >= 12) MUST trip cooldown. */
+static void test_ucsi_16bit_mask_and_wrap(void) {
+  ShengChargeHyst st;
+  ShengChargeHystOutput out;
+  sheng_charge_hyst_init(&st);
+
+  /* Enter bypass at 80% with packed word (errors=1, changes=0xfffe). */
+  ShengChargeHystInput in = make_in(80, 1u, 1u, 10000u);
+  in.ucsi_valid = 1u;
+  in.ucsi_chg = (1u << 16) | 0xfffeu;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.ucsi_prev == 0xfffeu);
+
+  /* High-16-bit error counter jumps +10 (e.g. dock SET_UOR rejects) while low 16-bit changes stay flat. */
+  in = make_in(80, 1u, 2u, 20000u);
+  in.ucsi_valid = 1u;
+  in.ucsi_chg = (11u << 16) | 0xfffeu;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.guardrail_trips == 0u && st.ucsi_prev == 0xfffeu);
+
+  /* 16-bit wraparound 0xfffe -> 0x0002 (delta = 4 < 12) with another high-16-bit error bump: stays in bypass. */
+  in = make_in(80, 1u, 3u, 30000u);
+  in.ucsi_valid = 1u;
+  in.ucsi_chg = (25u << 16) | 0x0002u;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.guardrail_trips == 0u && st.ucsi_prev == 0x0002u);
+
+  /* Real 16-bit wraparound storm: advance to 0xfff8 (no trip), then wrap to 0x0006 (delta = 14 >= 12) -> cooldown. */
+  sheng_charge_hyst_init(&st);
+  in = make_in(80, 1u, 10u, 100000u);
+  in.ucsi_valid = 1u;
+  in.ucsi_chg = 0xfff8u;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS);
+
+  in = make_in(80, 1u, 11u, 110000u);
+  in.ucsi_valid = 1u;
+  in.ucsi_chg = (3u << 16) | 0x0006u;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_COOLDOWN && st.guardrail_trips == 1u);
+}
+
+/* 10. Wake/cable VBUS epoch guard: pre-sleep cached 9V reading (old epoch) must NOT re-arm
+ *     pd_high_vbus_seen after reset_vbus_guard_epoch(); fresh post-wake 5V PD stays in bypass. */
+static void test_vbus_epoch_wake_guard(void) {
+  ShengChargeHyst st;
+  ShengChargeHystOutput out;
+  sheng_charge_hyst_init(&st);
+  CHECK(strcmp(sheng_ch_state_name(SHENG_CH_STATE_INIT), "init") == 0);
+
+  /* Epoch 1: 9V PD charger enters bypass and arms pd_high_vbus_seen. */
+  ShengChargeHystInput in = make_in(82, 1u, 1u, 10000u);
+  in.usb_mv = 8720;
+  in.vbus_sample_epoch = 1u;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.pd_high_vbus_seen == 1u);
+
+  /* Wake bumps epoch to 2; syncChargeLimit runs BEFORE post-wake BmUsbVoltage refresh (still epoch 1, 8720 mV). */
+  sheng_charge_hyst_reset_vbus_guard_epoch(&st, 2u);
+  in.cycle_seq = 1u;
+  in.now_ms = 20000u;
+  in.usb_mv = 8720;
+  in.vbus_sample_epoch = 1u; /* stale pre-sleep sample */
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.pd_high_vbus_seen == 0u && st.guardrail_trips == 0u);
+
+  /* Post-wake refresh arrives with new 5V PD charger (epoch 2, 5000 mV) across multiple cycles -> zero false trips! */
+  in.vbus_sample_epoch = 2u;
+  in.usb_mv = 5000;
+  for (uint32_t c = 2u; c <= 5u; ++c) {
+    in.cycle_seq = c;
+    in.now_ms = (uint64_t)c * 10000u + 20000u;
+    sheng_charge_hyst_step(&st, &in, &out);
+    CHECK(out.state == SHENG_CH_STATE_BYPASS && st.pd_high_vbus_seen == 0u && st.guardrail_trips == 0u);
+  }
+
+  /* Fresh 9V sample in epoch 2 re-arms detector, and real 9V->4.6V sag in epoch 2 trips cooldown cleanly. */
+  in.cycle_seq = 6u; in.now_ms = 80000u; in.usb_mv = 8720;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.pd_high_vbus_seen == 1u);
+  in.cycle_seq = 7u; in.now_ms = 90000u; in.usb_mv = 4620;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.low_vbus_streak == 1u);
+  in.cycle_seq = 8u; in.now_ms = 100000u; in.usb_mv = 4620;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_COOLDOWN && st.guardrail_trips == 1u);
+}
+
+/* 11. Corrupt raw gauge reading (-1) produces soc_policy_valid==0 so Plan B enters FAILSAFE, never BYPASS. */
+static void test_corrupt_gauge_blocks_false_bypass(void) {
+  ShengBattmgr bm;
+  ShengBatterySnapshot snap;
+  ShengChargeHyst st;
+  ShengChargeHystOutput out;
+  sheng_battmgr_init(&bm);
+  sheng_charge_hyst_init(&st);
+  bm.valid = (UINT64_C(1) << BmPresent) | (UINT64_C(1) << BmUsbOnline) | (UINT64_C(1) << BmStatus) |
+             (UINT64_C(1) << BmCapacity) | (UINT64_C(1) << BmGauge1Remaining) | (UINT64_C(1) << BmGauge1Full) |
+             (UINT64_C(1) << BmGauge2Remaining) | (UINT64_C(1) << BmGauge2Full);
+  bm.value[BmPresent] = 1;
+  bm.value[BmUsbOnline] = 1;
+  bm.value[BmStatus] = 1;
+  bm.value[BmCapacity] = 5000;
+  bm.value[BmGauge1Remaining] = -1;
+  bm.value[BmGauge1Full] = 4500;
+  bm.value[BmGauge2Remaining] = 2250;
+  bm.value[BmGauge2Full] = 4500;
+  sheng_battmgr_snapshot(&bm, &snap);
+  CHECK(snap.soc_policy_valid == 0);
+
+  ShengChargeHystInput in = make_in(snap.percent, 1u, 1u, 10000u);
+  in.charge_known = (snap.charge_known && snap.soc_policy_valid) ? 1u : 0u;
+  in.soc_pct = in.charge_known ? (int32_t)snap.percent : -1;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_FAILSAFE && out.cmd_limit_pct == 0u);
+}
+
 int main(void) {
   test_soc_boundaries_and_wide_hysteresis();
   test_sleep_294_synergy();
@@ -560,6 +638,9 @@ int main(void) {
   test_sensor_and_fault_failsafes();
   test_disable_and_custom_targets();
   test_battmgr_end_to_end_coupling();
+  test_ucsi_16bit_mask_and_wrap();
+  test_vbus_epoch_wake_guard();
+  test_corrupt_gauge_blocks_false_bypass();
   printf("PASS charge_hysteresis_host: %u checks\n", g_checks);
   return 0;
 }

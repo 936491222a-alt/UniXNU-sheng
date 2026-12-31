@@ -308,6 +308,7 @@ static void test_sic_bat_pid_all_profiles_and_jeita(void) {
     in.external = 0u;
     sheng_ct_step(&st, &in, &out);
     CHECK(out.write_due == 1u && out.thermal_level == 0u && out.fcc_ua == SHENG_CT_FCC_DEFAULT_UA);
+    CHECK(out.virtual_mc == SHENG_CT_TEMP_NONE);
     sheng_ct_step(&st, &in, &out);
     CHECK(out.write_due == 0u);
 
@@ -494,11 +495,65 @@ static void test_thermal_bypass_v2(void) {
     CHECK(st.active == 0u && st.hot_pending == 0u);
 }
 
+static void test_wake_missing_battery_temp_no_false_release(void) {
+    /* Wake regression: when already throttled and externalConnected=1 with board_valid=1
+     * but battery_mc=SHENG_CT_TEMP_NONE, sheng_ct_step() early-returns with out.virtual_mc=TEMP_NONE
+     * and write_due=0; callers must gate wake force-push on out.virtual_mc != SHENG_CT_TEMP_NONE
+     * (never pushing default level=0/22A), and preserve ctWakeForcePushPending until battery_mc
+     * recovers (even when recovered target equals st.applied_* so write_due stays 0). */
+    ShengChargeThermal st;
+    ShengCtInput in = {0};
+    ShengCtOutput out = {0};
+    sheng_ct_init(&st);
+    in.external = 1u;
+    in.dt_ms = 2000u;
+    in.max_level = 15u;
+    in.board_valid = 1u;
+    in.quiet_mc = 44000;
+    in.cpu_mc = 45000;
+    in.wifi_mc = 40000;
+    in.charger0_mc = 45000;
+    in.battery_mc = 44000;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.virtual_mc != SHENG_CT_TEMP_NONE && out.thermal_level > 0u && out.fcc_ua < SHENG_CT_FCC_DEFAULT_UA);
+    const uint8_t prev_lvl = out.thermal_level;
+    const uint32_t prev_fcc = out.fcc_ua;
+
+    /* Simulated wake tick: battery_mc missing, board ADC valid, wake force-push pending. */
+    uint8_t wake_force_push_pending = 1u;
+    in.battery_mc = SHENG_CT_TEMP_NONE;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.virtual_mc == SHENG_CT_TEMP_NONE && out.write_due == 0u);
+    CHECK(sheng_ct_should_push(in.external, &out, 1, &wake_force_push_pending) == 0);
+    CHECK(wake_force_push_pending == 1u);
+
+    /* Next tick: battery_mc recovers at same temperature -> target unchanged (write_due==0),
+     * yet pending wake force-push now fires with the real throttled limits and clears pending. */
+    in.battery_mc = 44000;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.virtual_mc != SHENG_CT_TEMP_NONE && out.write_due == 0u);
+    CHECK(out.thermal_level == prev_lvl && out.fcc_ua == prev_fcc);
+    CHECK(sheng_ct_should_push(in.external, &out, 0, &wake_force_push_pending) == 1);
+    CHECK(wake_force_push_pending == 0u);
+
+    /* Subsequent unchanged tick does not re-push once pending is cleared. */
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.write_due == 0u);
+    CHECK(sheng_ct_should_push(in.external, &out, 0, &wake_force_push_pending) == 0);
+
+    /* Unplug still pushes release via out.write_due even though external==0 and virtual_mc==TEMP_NONE. */
+    in.external = 0u;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.write_due == 1u && out.virtual_mc == SHENG_CT_TEMP_NONE);
+    CHECK(sheng_ct_should_push(in.external, &out, 0, &wake_force_push_pending) == 1);
+}
+
 int main(void) {
     test_adc5_find_and_scale();
     test_virtual_sensor_and_glitch_filter();
     test_monitor_bat_all_12_steps();
     test_sic_bat_pid_all_profiles_and_jeita();
+    test_wake_missing_battery_temp_no_false_release();
     test_battmgr_op_battery_set();
     test_thermal_bypass_v2();
     printf("PASS %u charge-thermal checks\n", g_checks);
