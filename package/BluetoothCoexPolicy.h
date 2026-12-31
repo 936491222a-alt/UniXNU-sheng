@@ -15,7 +15,7 @@ extern "C" {
 #define SHENG_BT_COEX_ON 1
 
 #define SHENG_BT_COEX_HOLD_NS 3000000000ULL         /* 3.0 s release hysteresis prevents AWDL ch-6 hop thrashing */
-#define SHENG_BT_WIFI_STA_AUTH_MIN 4u               /* NW_STA_AUTH (4) .. NW_STA_UP (6) in nw_abi.h */
+#define SHENG_BT_WIFI_STA_ASSOC_MIN 4u              /* NW_STA_ASSOC (4) .. NW_STA_UP (6) in nw_abi.h */
 #define SHENG_BT_DIAG_TEXT 256u
 
 /* HCI_LE_Remote_Connection_Parameter_Request floor in 1.25 ms slots:
@@ -107,7 +107,7 @@ static inline int sheng_bt_coex_evaluate(ShengBtCoexPolicy *p, int awdl_ch6, uin
     if (!p) return 0;
 
     const uint32_t awdl = awdl_ch6 ? 1u : 0u;
-    const uint32_t associated = wifi_sta_state >= SHENG_BT_WIFI_STA_AUTH_MIN;
+    const uint32_t associated = wifi_sta_state >= SHENG_BT_WIFI_STA_ASSOC_MIN;
     const uint32_t freq = associated ? wifi_freq_mhz : 0u;
     const uint32_t wifi2g = (associated && sheng_bt_is_wifi_2g_mhz(freq)) ? 1u : 0u;
 

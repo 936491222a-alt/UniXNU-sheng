@@ -25,6 +25,10 @@ REQUIRED_BT_TOKENS = (
     'bt-le-min-interval',
     'sleepQuiesceOnWorker',
     'sleepResumeOnWorker',
+    'geniQuiescedState',
+    'bt.geni.state != QBT_GENI_RUN',
+    'initial_boot_pending',
+    'SHENG_BT_WIFI_STA_ASSOC_MIN == NW_STA_ASSOC',
     'btSleepWake',
     'sheng_bt_sleep_quiesce',
     'sheng_bt_sleep_resume',
@@ -35,6 +39,10 @@ bt_src = (PACKAGE / 'BluetoothProbe.cpp').read_text(encoding='utf-8')
 missing = [tok for tok in REQUIRED_BT_TOKENS if tok not in bt_src]
 if missing:
     raise SystemExit(f'FAIL bluetooth contract: missing {missing} in BluetoothProbe.cpp')
+if 'bt.geni.state == QBT_GENI_RUN) ? quiesce() : 0' in bt_src:
+    raise SystemExit('FAIL bluetooth contract: stale GENI RUN-only quiesce ternary must not exist')
+if 'SHENG_BT_WIFI_STA_AUTH_MIN' in (PACKAGE / 'BluetoothCoexPolicy.h').read_text(encoding='utf-8'):
+    raise SystemExit('FAIL bluetooth contract: rename SHENG_BT_WIFI_STA_AUTH_MIN -> SHENG_BT_WIFI_STA_ASSOC_MIN')
 
 sleep_src = (PACKAGE / 'ShengSleep.cpp').read_text(encoding='utf-8')
 if sleep_src.count('sheng_bt_sleep_resume()') < 2:
@@ -43,6 +51,12 @@ if sleep_src.count('sheng_bt_sleep_resume()') < 2:
 wifi_src = (PACKAGE / 'WifiProbe.cpp').read_text(encoding='utf-8')
 if '__atomic_store_n(&st[0], r ? (uint32_t)(0x80000000u | (uint32_t)(-r & 0xffff)) : 21u, __ATOMIC_RELEASE)' not in wifi_src:
     raise SystemExit('FAIL bluetooth contract: WifiProbe.cpp must publish st[0]=21 with __ATOMIC_RELEASE')
+
+build_script = ROOT / 'scripts/build-gop-legacy-display-27.py'
+if build_script.is_file():
+    bsrc = build_script.read_text(encoding='utf-8')
+    if "'WifiProbe.cpp'" not in bsrc or 'missing_from_manifest' not in bsrc:
+        raise SystemExit('FAIL bluetooth contract: build-gop-legacy-display-27.py must hash WifiProbe.cpp and verify manifest completeness')
 
 diag_src = (PACKAGE / 'BootDiagExport.c').read_text(encoding='utf-8')
 for tok in ('unixnu_bt_coex', 'unixnu_bt_le_min_interval', 'unixnu_bt_coex_diag'):

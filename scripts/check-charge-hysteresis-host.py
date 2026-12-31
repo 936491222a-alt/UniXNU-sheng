@@ -11,11 +11,18 @@ PACKAGE = ROOT / 'kits/sheng' if (ROOT / 'kits/sheng').is_dir() else ROOT / 'pac
 REQUIRED_BATTERY_TOKENS = (
     'ShengChargeHysteresis.h',
     'native_charge_hyst_stats',
+    'native_charge_hyst_seq',
+    'publishChargeHystStats',
+    'commitFullCycleSnapshot',
+    'committedSnapValid',
+    'soc_policy_valid',
+    'SHENG_CH_STATE_INIT',
     'sheng_charge_hyst_init',
-    'sheng_charge_hyst_reset_vbus_guard',
+    'sheng_charge_hyst_reset_vbus_guard_epoch',
+    'vbusInFlightEpoch',
     'sheng_charge_hyst_step',
-    'suspendDone',
-    'chargeThermalDone && suspendDone',
+    'sheng_battmgr_sleep_settled',
+    'WillSleep settle timeout',
     'native_usb_stats[43], __ATOMIC_RELAXED) & 0xffffu',
     'sheng_power_read_charge_hyst_target',
     'sheng_power_read_charge_hyst_band',
@@ -38,7 +45,8 @@ if missing:
 
 diag_src = (PACKAGE / 'BootDiagExport.c').read_text(encoding='utf-8')
 for tok in ('unixnu_charge_hyst_target', 'unixnu_charge_hyst_band', 'unixnu_charge_full_once',
-            'unixnu_charge_hyst_status', 'sheng_charge_hyst_legacy_reqs', 'EBUSY'):
+            'unixnu_charge_hyst_status', 'sheng_charge_hyst_legacy_reqs', 'EBUSY',
+            'native_charge_hyst_seq', 'read_charge_hyst_snapshot'):
     if tok not in diag_src:
         raise SystemExit(f'FAIL charge-hysteresis contract: missing {tok} in BootDiagExport.c')
 

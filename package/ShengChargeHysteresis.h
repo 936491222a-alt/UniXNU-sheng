@@ -52,6 +52,7 @@ enum {
     SHENG_CH_STATE_FULL_ONCE = 3u,
     SHENG_CH_STATE_COOLDOWN  = 4u,
     SHENG_CH_STATE_FAILSAFE  = 5u,
+    SHENG_CH_STATE_INIT      = 6u,
 };
 
 typedef struct {
@@ -67,6 +68,7 @@ typedef struct {
     uint8_t last_cmd_pct;
     uint32_t last_invalid_cycle;
     uint32_t last_guard_cycle;
+    uint32_t vbus_guard_epoch;
     uint32_t ucsi_prev;
     uint64_t last_guard_ms;
     uint64_t cooldown_until_ms;
@@ -91,6 +93,7 @@ typedef struct {
     int32_t batt_temp_mc;      /* millidegrees C (e.g. 35000 = 35.0 C) */
     uint8_t is_pd_adapter;     /* 1 for PD / PD_DRP / PD_PPS (6..8) */
     int32_t usb_mv;            /* USB VBUS in mV (<=0 if unavailable) */
+    uint32_t vbus_sample_epoch;/* wake/cable generation of usb_mv (must be >= st->vbus_guard_epoch to arm/trip) */
     uint8_t ucsi_valid;        /* 1 if ucsi_chg counter is available */
     uint32_t ucsi_chg;         /* monotonic UCSI chg counter (native_usb_stats[43]) */
     uint8_t adsp_faulted;      /* bm.charge_limit_faulted */
@@ -155,6 +158,7 @@ static inline const char *sheng_ch_state_name(uint8_t state)
     case SHENG_CH_STATE_FULL_ONCE: return "full-once";
     case SHENG_CH_STATE_COOLDOWN:  return "cooldown";
     case SHENG_CH_STATE_FAILSAFE:  return "failsafe";
+    case SHENG_CH_STATE_INIT:      return "init";
     default:                       return "unknown";
     }
 }
@@ -174,6 +178,7 @@ static inline void sheng_charge_hyst_init(ShengChargeHyst *st)
     st->last_cmd_pct = 0u;
     st->last_invalid_cycle = 0u;
     st->last_guard_cycle = 0u;
+    st->vbus_guard_epoch = 0u;
     st->ucsi_prev = 0u;
     st->last_guard_ms = 0u;
     st->cooldown_until_ms = 0u;
@@ -183,12 +188,18 @@ static inline void sheng_charge_hyst_init(ShengChargeHyst *st)
     st->failsafe_trips = 0u;
 }
 
-static inline void sheng_charge_hyst_reset_vbus_guard(ShengChargeHyst *st)
+static inline void sheng_charge_hyst_reset_vbus_guard_epoch(ShengChargeHyst *st, uint32_t min_epoch)
 {
     if (!st) return;
     st->pd_high_vbus_seen = 0u;
     st->low_vbus_streak = 0u;
     st->ucsi_prev_valid = 0u;
+    if (min_epoch > st->vbus_guard_epoch) st->vbus_guard_epoch = min_epoch;
+}
+
+static inline void sheng_charge_hyst_reset_vbus_guard(ShengChargeHyst *st)
+{
+    sheng_charge_hyst_reset_vbus_guard_epoch(st, 0u);
 }
 
 static inline void sheng_charge_hyst_step(ShengChargeHyst *st,
@@ -351,7 +362,8 @@ static inline void sheng_charge_hyst_step(ShengChargeHyst *st,
 
     /* Confirmed externally powered from here onward. */
     st->was_external = 1u;
-    if (in->is_pd_adapter && in->usb_mv >= SHENG_CH_HIGH_VBUS_MV) st->pd_high_vbus_seen = 1u;
+    const int vbus_fresh = in->vbus_sample_epoch >= st->vbus_guard_epoch;
+    if (vbus_fresh && in->is_pd_adapter && in->usb_mv >= SHENG_CH_HIGH_VBUS_MV) st->pd_high_vbus_seen = 1u;
 
     /* 7. Missing battery or invalid/anomalous SoC & freeze temperature fail-safes. */
     if (!in->present) {
@@ -460,9 +472,9 @@ static inline void sheng_charge_hyst_step(ShengChargeHyst *st,
             st->last_guard_cycle = in->cycle_seq;
             st->last_guard_ms = in->now_ms;
             if (in->is_pd_adapter) {
-                /* Only arm 9V->5V sag detection if this plug session previously negotiated >= 7.5V PD,
+                /* Only arm 9V->5V sag detection if this plug/wake epoch previously negotiated >= 7.5V PD,
                  * so a legitimate steady 5V-only USB-C PD charger never false-trips cooldown. */
-                if (st->pd_high_vbus_seen && in->usb_mv > 0 && in->usb_mv < SHENG_CH_LOW_VBUS_MV) {
+                if (vbus_fresh && st->pd_high_vbus_seen && in->usb_mv > 0 && in->usb_mv < SHENG_CH_LOW_VBUS_MV) {
                     if (st->low_vbus_streak < 255u) st->low_vbus_streak++;
                 } else {
                     st->low_vbus_streak = 0u;

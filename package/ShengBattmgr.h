@@ -43,6 +43,8 @@ extern "C" {
 #define SHENG_BATTMGR_CHARGE_LIMIT_MAX 95u
 #define SHENG_BATTMGR_CHARGE_LIMIT_HYST 2u
 #define SHENG_BATTMGR_SUSPEND_MAX_TRIES 3u
+#define SHENG_BATTMGR_CLEAR_BACKOFF_CYCLES 3u
+#define SHENG_BATTMGR_CLEAR_MAX_ROUNDS 4u
 #define SHENG_AC_DEBOUNCE_STEP_MS 500u
 #define SHENG_AC_DEBOUNCE_MIN_STEP_MS 450u
 #define SHENG_AC_DEBOUNCE_CONFIRMS 2u
@@ -85,6 +87,9 @@ typedef struct {
     uint8_t smart_chg_mode;           /* 0 none, 1 nav (0x03/0x02), 2 global (0x11/0x10) */
     uint8_t smart_chg_applied_pct;
     uint8_t smart_chg_clear_stage;    /* 0 none, 1 sent mode-disable (0x02/0x10), 2 sent 0x00 */
+    uint8_t smart_chg_clear_unconfirmed; /* 1 when clear failed/timed out and hardware 0x70 is not yet confirmed 0 */
+    uint8_t smart_chg_clear_backoff;     /* refresh cycles remaining before next bounded clear retry */
+    uint8_t smart_chg_clear_rounds;      /* number of failed clear rounds attempted */
     int8_t suspend_wanted, suspend_acked, suspend_in_flight; /* -1 none/unknown, 0 disable, 1 enable */
     uint8_t suspend_tries, suspend_verify_pending;
     uint32_t suspend_in_flight_val;
@@ -110,6 +115,7 @@ typedef struct {
     int present, external, charging, charge_inhibited, fully_charged, warn, critical;
     int percent;                  /* 0..100 */
     int charge_known;             /* percent comes from a reading, not a default */
+    int soc_policy_valid;         /* 1 when raw SoC inputs passed pre-clamp bounds checks for charge-limit policy */
     int external_known, status_known; /* unknown charger state must not publish a disconnect */
     int voltage_mv, current_ma;   /* current: positive while the battery takes charge */
     int temperature, temperature_valid;  /* valid: a reading in the range a battery can have */
@@ -149,6 +155,10 @@ void sheng_battmgr_set_thermal_level(ShengBattmgr *b, int level);
 void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua);
 /* Non-zero while any request (read or write) is awaiting an ADSP reply. */
 int sheng_battmgr_busy(const ShengBattmgr *b);
+/* Non-zero when XM_PROP_SMART_CHG (0x70) has no in-flight write, pending read-back verify, or pending stage-2 clear. */
+int sheng_battmgr_suspend_settled(const ShengBattmgr *b);
+/* Non-zero when WillSleep charging thermal (CHG_ONLY FCC/level) and 0x70 bypass handoff are fully settled. */
+int sheng_battmgr_sleep_settled(const ShengBattmgr *b, int charge_thermal_enabled, int external_connected);
 /* The notification enable request (sent once the channel is up). */
 uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES]);
 /* Starts a refresh cycle (no effect while one runs: it is remembered and runs after). slow: also the fields that hardly change. */

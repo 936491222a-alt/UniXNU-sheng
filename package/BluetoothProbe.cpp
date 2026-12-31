@@ -27,6 +27,9 @@
 #include "BluetoothCoexPolicy.h"
 #include "nw_abi.h"
 
+static_assert(SHENG_BT_WIFI_STA_ASSOC_MIN == NW_STA_ASSOC,
+              "Update SHENG_BT_WIFI_STA_ASSOC_MIN to match NW_STA_ASSOC in nw_abi.h");
+
 extern "C" void nw_wifi_status_get(struct nw_wifi_status *) __attribute__((weak_import));
 
 extern "C" int armcpu_spi_attach(uint32_t,bool,void(*)(void *),void *,uint32_t *,uint64_t *);
@@ -84,7 +87,7 @@ struct Bluetooth {
     unsigned log,baud;
     uint8_t address[6];
     bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback;
-    bool sleep_quiesced,sleep_quiesce_ok,sleep_gated_by_us,rx_wake_byte_pending;
+    bool sleep_quiesced,sleep_quiesce_ok,sleep_gated_by_us,rx_wake_byte_pending,initial_boot_pending;
     bool coex_pushed_valid,coex_pushed_active;
     uint8_t loop_rx[16];unsigned loop_length;
 } bt;
@@ -342,6 +345,7 @@ int stopEngine() {
     uwr(nullptr,0x618,UINT32_MAX);uwr(nullptr,0x648,UINT32_MAX);
     uwr(nullptr,0xc44,UINT32_MAX);uwr(nullptr,0xd44,UINT32_MAX);
     bt.geni.state=QBT_GENI_OFF;bt.geni.rx_busy=bt.geni.tx_busy=false;
+    bt.geni.rx_ready=bt.geni.rx_offset=0;bt.geni.stop_deadline=0;
     return 0;
 }
 uint32_t linePins() {
@@ -465,29 +469,47 @@ void powerResult(bool enabled,int error) {
     printf("[bluetooth] power=%u result=%d baud=%u\n",enabled,error,info.baud);
     if(error && bt.geni.error)printf("[bluetooth uart] error=%d irq=%x/%x/%x/%x\n",bt.geni.error,bt.geni.fault_irq[0],bt.geni.fault_irq[1],bt.geni.fault_irq[2],bt.geni.fault_irq[3]);
 }
+bool geniQuiescedState() {
+    return bt.geni.state == QBT_GENI_STOPPED || bt.geni.state == QBT_GENI_OFF;
+}
 void sleepQuiesceOnWorker() {
     if (!bt.sleep_quiesced) {
         bool quiescedOk = true;
         if (bt.powered) {
             if (!bt.gated) {
                 int ce = clockVote(nullptr, false);
-                if (ce == 0) {
+                if (ce == 0 && bt.gated && geniQuiescedState()) {
                     bt.sleep_gated_by_us = true;
                 } else {
-                    // Fallback if IBS clockVote raced with active traffic: force UART14 DMA stop before platform sleep.
-                    int qe = (bt.geni.state == QBT_GENI_RUN) ? quiesce() : 0;
-                    if (qe != 0) qe = stopEngine();
+                    /* Fallback when IBS clockVote raced with active traffic or RX backpressure left
+                     * GENI in an intermediate CANCEL/ABORT/RESET state: only confirmed terminal
+                     * STOPPED/OFF states may cross platform sleep. */
+                    int qe = 0;
+                    if (bt.gated) {
+                        if (!serialClock(true)) qe = -EIO;
+                        else { disarmRxWake(); IODelay(10); bt.gated = false; }
+                    }
+                    if (qe == 0 && !geniQuiescedState()) {
+                        if (bt.geni.state == QBT_GENI_RUN || bt.geni.state == QBT_GENI_CANCEL ||
+                            bt.geni.state == QBT_GENI_ABORT || bt.geni.state == QBT_GENI_RESET) {
+                            qe = quiesce();
+                        } else {
+                            qe = -EIO;
+                        }
+                        if (qe != 0 || !geniQuiescedState()) qe = stopEngine();
+                    }
+                    if (qe != 0 || !geniQuiescedState()) quiescedOk = false;
                     irqMask(nullptr, true);
                     if (bt.clocked) {
                         uwr(nullptr, 0x2ac, 0x80000001u);
                         if (serialClock(false)) bt.gated = true;
                         else quiescedOk = false;
                     }
-                    if (qe != 0) quiescedOk = false;
                     bt.sleep_gated_by_us = true;
                 }
             } else {
                 bt.sleep_gated_by_us = false;
+                if (!geniQuiescedState()) quiescedOk = false;
             }
         }
         bt.sleep_quiesce_ok = quiescedOk;
@@ -501,12 +523,13 @@ void sleepResumeOnWorker() {
     const bool ok = bt.sleep_quiesce_ok;
     bt.sleep_quiesce_ok = false;
     if (!bt.powered) {bt.sleep_gated_by_us = false; return;}
+    if (!ok) {
+        bt.sleep_gated_by_us = false;
+        if (bt.core) qbt_fail(bt.core, -EIO);
+        return;
+    }
     if (bt.sleep_gated_by_us) {
         bt.sleep_gated_by_us = false;
-        if (!ok) {
-            if (bt.core) qbt_fail(bt.core, -EIO);
-            return;
-        }
         int re = 0;
         if (bt.gated) {
             if (!serialClock(true)) re = -EIO;
@@ -520,8 +543,15 @@ void sleepResumeOnWorker() {
                 const uint32_t savedBaud = bt.baud ? bt.baud : 3200000u;
                 re = prepareEngine();
                 if (re == 0) re = (savedBaud != bt.baud) ? setRate(nullptr, savedBaud) : qbt_geni_start(&bt.geni);
+            } else {
+                /* Unexpected intermediate or faulted GENI state: force hard stop + re-prepare + restore baud. */
+                const uint32_t savedBaud = bt.baud ? bt.baud : 3200000u;
+                re = stopEngine();
+                if (re == 0) re = prepareEngine();
+                if (re == 0) re = (savedBaud != bt.baud) ? setRate(nullptr, savedBaud) : qbt_geni_start(&bt.geni);
             }
         }
+        if (re == 0 && bt.geni.state != QBT_GENI_RUN) re = -EIO;
         if (re == 0) irqMask(nullptr, false);
         else if (bt.core) qbt_fail(bt.core, re);
     }
@@ -633,9 +663,15 @@ void worker(void *,wait_result_t) {
             waitUntil(nullptr,nowNs(nullptr)+10000000ULL);
         }
     }
+    bt.initial_boot_pending = true;
     if (!__atomic_load_n(&bt.sleep_requested, __ATOMIC_ACQUIRE)) {
+        bt.initial_boot_pending = false;
         e=powerOn();if(e)(void)powerOff();powerResult(true,e);
         if(!e)syncWifiCoex(true);
+    } else {
+        /* Lid-closed cold boot: publish EAGAIN so /dev/cu.BLTH open and kern.qbt_boot never hang
+         * on boot==-1; initial_boot_pending completes first bring-up automatically upon wake. */
+        powerResult(true, -EAGAIN);
     }
     uint64_t health=nowNs(nullptr)+1000000000ULL,closeAt=0;
     for(;;) {
@@ -657,6 +693,13 @@ void worker(void *,wait_result_t) {
             continue;
         }
         if (bt.sleep_quiesced) sleepResumeOnWorker();
+        if (bt.initial_boot_pending && !__atomic_load_n(&bt.sleep_requested, __ATOMIC_ACQUIRE)) {
+            bt.initial_boot_pending = false;
+            if (!bt.powered) {
+                e=powerOn();if(e)(void)powerOff();powerResult(true,e);
+                if(!e)syncWifiCoex(true);
+            }
+        }
         uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);
         if(command){e=command==1?powerOn():powerOff();if(e && command==1)(void)powerOff();powerResult(command==1,e);if(command==1 && !e)syncWifiCoex(true);}
         if(bt.powered && !__atomic_load_n(&bt.sleep_requested, __ATOMIC_ACQUIRE)) {

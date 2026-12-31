@@ -554,6 +554,81 @@ static void test_ucsi_16bit_mask_and_wrap(void) {
   CHECK(out.state == SHENG_CH_STATE_COOLDOWN && st.guardrail_trips == 1u);
 }
 
+/* 10. Wake/cable VBUS epoch guard: pre-sleep cached 9V reading (old epoch) must NOT re-arm
+ *     pd_high_vbus_seen after reset_vbus_guard_epoch(); fresh post-wake 5V PD stays in bypass. */
+static void test_vbus_epoch_wake_guard(void) {
+  ShengChargeHyst st;
+  ShengChargeHystOutput out;
+  sheng_charge_hyst_init(&st);
+  CHECK(strcmp(sheng_ch_state_name(SHENG_CH_STATE_INIT), "init") == 0);
+
+  /* Epoch 1: 9V PD charger enters bypass and arms pd_high_vbus_seen. */
+  ShengChargeHystInput in = make_in(82, 1u, 1u, 10000u);
+  in.usb_mv = 8720;
+  in.vbus_sample_epoch = 1u;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.pd_high_vbus_seen == 1u);
+
+  /* Wake bumps epoch to 2; syncChargeLimit runs BEFORE post-wake BmUsbVoltage refresh (still epoch 1, 8720 mV). */
+  sheng_charge_hyst_reset_vbus_guard_epoch(&st, 2u);
+  in.cycle_seq = 1u;
+  in.now_ms = 20000u;
+  in.usb_mv = 8720;
+  in.vbus_sample_epoch = 1u; /* stale pre-sleep sample */
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.pd_high_vbus_seen == 0u && st.guardrail_trips == 0u);
+
+  /* Post-wake refresh arrives with new 5V PD charger (epoch 2, 5000 mV) across multiple cycles -> zero false trips! */
+  in.vbus_sample_epoch = 2u;
+  in.usb_mv = 5000;
+  for (uint32_t c = 2u; c <= 5u; ++c) {
+    in.cycle_seq = c;
+    in.now_ms = (uint64_t)c * 10000u + 20000u;
+    sheng_charge_hyst_step(&st, &in, &out);
+    CHECK(out.state == SHENG_CH_STATE_BYPASS && st.pd_high_vbus_seen == 0u && st.guardrail_trips == 0u);
+  }
+
+  /* Fresh 9V sample in epoch 2 re-arms detector, and real 9V->4.6V sag in epoch 2 trips cooldown cleanly. */
+  in.cycle_seq = 6u; in.now_ms = 80000u; in.usb_mv = 8720;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.pd_high_vbus_seen == 1u);
+  in.cycle_seq = 7u; in.now_ms = 90000u; in.usb_mv = 4620;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.low_vbus_streak == 1u);
+  in.cycle_seq = 8u; in.now_ms = 100000u; in.usb_mv = 4620;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_COOLDOWN && st.guardrail_trips == 1u);
+}
+
+/* 11. Corrupt raw gauge reading (-1) produces soc_policy_valid==0 so Plan B enters FAILSAFE, never BYPASS. */
+static void test_corrupt_gauge_blocks_false_bypass(void) {
+  ShengBattmgr bm;
+  ShengBatterySnapshot snap;
+  ShengChargeHyst st;
+  ShengChargeHystOutput out;
+  sheng_battmgr_init(&bm);
+  sheng_charge_hyst_init(&st);
+  bm.valid = (UINT64_C(1) << BmPresent) | (UINT64_C(1) << BmUsbOnline) | (UINT64_C(1) << BmStatus) |
+             (UINT64_C(1) << BmCapacity) | (UINT64_C(1) << BmGauge1Remaining) | (UINT64_C(1) << BmGauge1Full) |
+             (UINT64_C(1) << BmGauge2Remaining) | (UINT64_C(1) << BmGauge2Full);
+  bm.value[BmPresent] = 1;
+  bm.value[BmUsbOnline] = 1;
+  bm.value[BmStatus] = 1;
+  bm.value[BmCapacity] = 5000;
+  bm.value[BmGauge1Remaining] = -1;
+  bm.value[BmGauge1Full] = 4500;
+  bm.value[BmGauge2Remaining] = 2250;
+  bm.value[BmGauge2Full] = 4500;
+  sheng_battmgr_snapshot(&bm, &snap);
+  CHECK(snap.soc_policy_valid == 0);
+
+  ShengChargeHystInput in = make_in(snap.percent, 1u, 1u, 10000u);
+  in.charge_known = (snap.charge_known && snap.soc_policy_valid) ? 1u : 0u;
+  in.soc_pct = in.charge_known ? (int32_t)snap.percent : -1;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_FAILSAFE && out.cmd_limit_pct == 0u);
+}
+
 int main(void) {
   test_soc_boundaries_and_wide_hysteresis();
   test_sleep_294_synergy();
@@ -564,6 +639,8 @@ int main(void) {
   test_disable_and_custom_targets();
   test_battmgr_end_to_end_coupling();
   test_ucsi_16bit_mask_and_wrap();
+  test_vbus_epoch_wake_guard();
+  test_corrupt_gauge_blocks_false_bypass();
   printf("PASS charge_hysteresis_host: %u checks\n", g_checks);
   return 0;
 }
