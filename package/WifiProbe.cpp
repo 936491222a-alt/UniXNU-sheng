@@ -1278,8 +1278,7 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     const int control = controlStart();
     if (control) native_wifi_logf(3, "wifi: control endpoint registration failed: %d", control);
     const int r = nw_wifi_start(&plat, &board);
-    if (r) __atomic_store_n(&st[0], (uint32_t)(0x80000000u | (uint32_t)(-r & 0xffff)), __ATOMIC_RELEASE);
-    else __atomic_store_n(&st[0], 21u, __ATOMIC_RELEASE);
+    __atomic_store_n(&st[0], r ? (uint32_t)(0x80000000u | (uint32_t)(-r & 0xffff)) : 21u, __ATOMIC_RELEASE);
     bool netDone = false;
     // The loop runs on interrupts once the MSI line is attached: it sleeps until the endpoint signals, a frame is queued to send or the
     // module's next timer may be due (10 ms), and goes round again at once while frames move. Without the line it falls back to polling

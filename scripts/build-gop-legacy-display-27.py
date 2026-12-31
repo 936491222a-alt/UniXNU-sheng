@@ -288,7 +288,21 @@ r = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELO
 source = ROOT / 'kits/sheng/LegacyDisplayProbe.cpp'
 
 
+compiled_sources = []
+
+
+def note_compiled_source(src):
+    p = Path(src).resolve()
+    try:
+        p.relative_to(OUT.resolve())
+        return
+    except ValueError:
+        pass
+    compiled_sources.append(p)
+
+
 def compile_cpp(src, dst, extra=()):
+    note_compiled_source(src)
     cmd, args, i = [], r['arguments'], 0
     while i < len(args):
         value = args[i]
@@ -311,6 +325,7 @@ def compile_cpp(src, dst, extra=()):
 
 def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
     """A C board core with the flags of one kernel C file (osfmk for the cores, bsd for the VFS readers)."""
+    note_compiled_source(src)
     rc = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837' / recipe).read_text().strip().rstrip(','))
     cmd, args, i = [], rc['arguments'], 0
     while i < len(args):
@@ -332,6 +347,7 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
 
 def compile_cpp_asm(src, dst, extra=()):
     """Compile a kernel C++ source to assembly (-S) for post-processing."""
+    note_compiled_source(src)
     cmd, args, i = [], r['arguments'], 0
     while i < len(args):
         value = args[i]
@@ -1184,8 +1200,10 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreIdentityFile.h',
            ROOT / f'scripts/hid-device-{BUILD}.json', hid_probe]
-sources += [KITS / name for name in ('CpuFreqProbe.cpp', 'CpuFreqSnapshot.h', 'ThermalPolicy.h', 'ThermalProbe.h', 'ThermalProbe.cpp', 'ThermalLevel.h', 'ThermalLevel.cpp', 'GpuPowerProbe.cpp', 'GpuDcvsPolicy.h', 'GpuIfpc.h', 'GpuLlcc.h')]
-sources += [KITS / name for name in ('BluetoothProbe.cpp', 'BluetoothFirmware.h', 'BluetoothHciTrace.h', 'BluetoothCoexPolicy.h', 'WcnPower.h')]
+sources += [KITS / name for name in ('CpuFreqProbe.cpp', 'CpuFreqSnapshot.h', 'BoardClock.cpp', 'GpuMemoryPool.cpp',
+            'ThermalPolicy.h', 'ThermalProbe.h', 'ThermalProbe.cpp', 'ThermalLevel.h', 'ThermalLevel.cpp',
+            'GpuPowerProbe.cpp', 'GpuDcvsPolicy.h', 'GpuIfpc.h', 'GpuLlcc.h')]
+sources += [KITS / name for name in ('WifiProbe.cpp', 'WifiNet.cpp', 'BluetoothProbe.cpp', 'BluetoothFirmware.h', 'BluetoothHciTrace.h', 'BluetoothCoexPolicy.h', 'WcnPower.h')]
 sources += [WIFI / 'include/nw_abi.h']
 sources += [KITS / name for name in ('AudioProbe.cpp', 'ShengAudioReach.c', 'ShengAudioReach.h', 'ShengGpr.c', 'ShengGpr.h',
             'ShengAudioStream.h', 'ShengAudioOob.h', 'ShengCs35l43.c', 'ShengCs35l43.h', 'ShengStockFallbackEq.h',
@@ -1213,10 +1231,13 @@ if (CAM / 'include/QcomCamPipeline.h').exists() and (CAM / 'kernel/QcomCameraDar
 sources += [Path(name) for name in json.loads((IRIS_OUT / 'c/report.json').read_text())['source']]
 for directory in ('include', 'kernel', 'src', 'shim'):
     sources += sorted((IRIS / directory).rglob('*.h')) + sorted((IRIS / directory).glob('*.cpp'))
-sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe.cpp', 'AppleARMBacklight.cpp',
+sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'AdspProbe.cpp', 'AdspFirmware.c',
+            'QcomMdt.c', 'FatVolume.c', 'QcomSmem.c', 'QcomSmp2p.c', 'QcomGlink.c', 'QcomQmp.c', 'QcomRpmh.c', 'MhiBoot.c',
+            'UsbProbe.cpp', 'BacklightProbe.cpp', 'DisplayTimingProbe.cpp', 'AppleARMBacklight.cpp',
             'ShengDisplayStandby.cpp', 'ShengDisplayStandby.h', 'ShengPanelPower.cpp', 'ShengPanelPower.h',
             'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengDp.cpp', 'ShengDp.h', 'ShengDpCore.h', 'ShengQmpDpTables.h',
-            'ShengBattery.cpp', 'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengAdc5Gen3.h', 'ShengChargeThermal.h',
+            'BatteryProbe.cpp', 'ShengBattery.cpp', 'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengChargeAuth.c',
+            'ShengAdc5Gen3.h', 'ShengChargeThermal.h',
             'QcomQrtr.h', 'QcomQrtr.c', 'ShengQrtr.c', 'QcomQshPb.h', 'QcomQshAls.h', 'ShengAls.c',
             'QcomTftpQrtr.h', 'ShengTftp.c', 'QcomFastrpcProto.h', 'QcomFastrpcListener.h',
             'ShengSensorsVfs.h', 'ShengSensorsRegistryData.h', 'ShengFastRpc.cpp')]
@@ -1238,7 +1259,7 @@ if MACOS:
                                              'ShengDevauth.c', 'ShengDevauth.h')]
     sources += [ROOT / 'drivers/SoftwareAES/NativeAES.cpp', ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
                 KITS / 'SoftwareAesProbe.cpp', KITS / 'FairPlayIdentity.cpp', KITS / 'FairPlayIdentity.h',
-                KITS / 'ShengExternalDisplay.cpp',
+                KITS / 'ShengEthernet.cpp', KITS / 'ShengExternalDisplay.cpp',
                 Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
     if HAS_ALS_HID:
         sources += [KITS / 'ShengAlsHidCore.h', KITS / 'ShengAlsHidService.cpp', ALS_HID_ABI_PATH]
@@ -1257,6 +1278,10 @@ def source_name(path):
     except ValueError:
         return str(path)
 
+
+hashed_resolved = {Path(p).resolve() for p in sources}
+missing_from_manifest = sorted({source_name(p) for p in compiled_sources if p not in hashed_resolved})
+require(not missing_from_manifest, f'compiled inputs missing from source_sha256: {missing_from_manifest}')
 
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     page_size=PAGE_SIZE,

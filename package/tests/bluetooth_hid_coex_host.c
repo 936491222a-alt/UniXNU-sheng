@@ -61,7 +61,8 @@ static void test_coex_auto_wifi_and_awdl_hysteresis(void) {
   CHECK(p.mode == SHENG_BT_COEX_AUTO && !p.active);
   CHECK(sheng_bt_coex_next_deadline(&p) == UINT64_MAX);
 
-  /* Unassociated Wi-Fi (state < 4) even with stale 2.4 GHz freq does not activate coex. */
+  /* Unassociated Wi-Fi (state < SHENG_BT_WIFI_STA_ASSOC_MIN=4, e.g. NW_STA_AUTH=3) does not activate coex. */
+  CHECK(SHENG_BT_WIFI_STA_ASSOC_MIN == 4u);
   CHECK(sheng_bt_coex_evaluate(&p, 0, 3u, 2412u, 1000000000ULL, &changed) == 0);
   CHECK(!changed && !p.wifi_2g_active && p.wifi_freq_mhz == 0u);
 
