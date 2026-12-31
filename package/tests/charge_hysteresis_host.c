@@ -625,6 +625,17 @@ static void test_corrupt_gauge_blocks_false_bypass(void) {
   ShengChargeHystInput in = make_in(snap.percent, 1u, 1u, 10000u);
   in.charge_known = (snap.charge_known && snap.soc_policy_valid) ? 1u : 0u;
   in.soc_pct = in.charge_known ? (int32_t)snap.percent : -1;
+  /* Missing one of the 4 dual fuel-gauge fields (P1-C1): BmCapacity still displays 82% for UI,
+   * but soc_policy_valid MUST be 0 so Plan B enters FAILSAFE and never triggers off raw BmCapacity. */
+  bm.valid &= ~(UINT64_C(1) << BmGauge2Remaining);
+  bm.value[BmCapacity] = 8200;
+  bm.value[BmGauge1Remaining] = 4000;
+  sheng_battmgr_snapshot(&bm, &snap);
+  CHECK(snap.charge_known == 1 && snap.percent == 82 && snap.soc_policy_valid == 0);
+
+  in = make_in(snap.percent, 1u, 2u, 20000u);
+  in.charge_known = (snap.charge_known && snap.soc_policy_valid) ? 1u : 0u;
+  in.soc_pct = in.charge_known ? (int32_t)snap.percent : -1;
   sheng_charge_hyst_step(&st, &in, &out);
   CHECK(out.state == SHENG_CH_STATE_FAILSAFE && out.cmd_limit_pct == 0u);
 }

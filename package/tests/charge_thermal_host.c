@@ -434,14 +434,30 @@ static void test_battmgr_op_battery_set(void) {
     CHECK(sheng_battmgr_next(&b, req) == 24u); sheng_battmgr_timeout(&b);
     CHECK(b.fcc_tries == 3u && sheng_battmgr_next(&b, req) == 0u);
 
-    /* New FCC value resets tries and succeeds cleanly on ACK. */
+    /* New FCC value after prior timeouts requires BmChargeCurrent read-back <= wanted (P0-C3). */
     sheng_battmgr_set_fcc_ua(&b, 5000000u);
     CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 20) == 5000000u);
     put32_u(resp + 12, SHENG_BATTMGR_PROP_CHARGE_CURRENT);
     put32_u(resp + 16, 5000000u);
     put32_u(resp + 20, 0u);
     CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
-    CHECK(b.fcc_acked == 5000000u && b.fcc_sets == 1u && sheng_battmgr_next(&b, req) == 0u);
+    CHECK(b.fcc_timeout_dirty == 1u && b.fcc_verify_pending == 1u && b.fcc_acked == 0u);
+    /* Complete the triggered read-back cycle with BmChargeCurrent == 5000000 uA -> confirms fcc_acked! */
+    for (;;) {
+        const uint32_t n = sheng_battmgr_next(&b, req);
+        CHECK(n == 24u);
+        const uint32_t op = le32_u(req + 8), prop = le32_u(req + 16);
+        put32_u(resp, SHENG_BATTMGR_OWNER);
+        put32_u(resp + 4, SHENG_BATTMGR_TYPE_REQUEST);
+        put32_u(resp + 8, op);
+        put32_u(resp + 12, prop);
+        put32_u(resp + 16, (op == SHENG_BATTMGR_OP_BATTERY_GET && prop == SHENG_BATTMGR_PROP_CHARGE_CURRENT) ? 5000000u : 0u);
+        put32_u(resp + 20, 0u);
+        const int r = sheng_battmgr_receive(&b, resp, sizeof resp);
+        if (r == BmCycleDone) break;
+        CHECK(r == BmAnswer);
+    }
+    CHECK(b.fcc_acked == 5000000u && b.fcc_timeout_dirty == 0u && b.fcc_sets == 1u && sheng_battmgr_next(&b, req) == 0u);
 
     /* Lowering thermal level + lowering FCC (e.g. WillSleep -> CHG_ONLY) must send lower FCC first. */
     sheng_battmgr_set_thermal_level(&b, 0);
@@ -455,16 +471,37 @@ static void test_battmgr_op_battery_set(void) {
     CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT);
     sheng_battmgr_timeout(&b);
     CHECK(sheng_battmgr_next(&b, req) == 0u);
-    /* Once a new lower FCC succeeds, thermal_level=0 is immediately released. */
+    /* Once a new lower FCC succeeds and read-back confirms <= 3.5 A, thermal_level=0 is released. */
     sheng_battmgr_set_fcc_ua(&b, 3500000u);
     CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT);
+    put32_u(resp, SHENG_BATTMGR_OWNER);
+    put32_u(resp + 4, SHENG_BATTMGR_TYPE_REQUEST);
+    put32_u(resp + 8, SHENG_BATTMGR_OP_BATTERY_SET);
     put32_u(resp + 12, SHENG_BATTMGR_PROP_CHARGE_CURRENT);
     put32_u(resp + 16, 3500000u);
     put32_u(resp + 20, 0u);
     CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
-    CHECK(b.fcc_acked == 3500000u);
+    CHECK(b.fcc_verify_pending == 1u && b.fcc_acked == 0u);
+    for (;;) {
+        const uint32_t n = sheng_battmgr_next(&b, req);
+        CHECK(n == 24u);
+        const uint32_t op = le32_u(req + 8), prop = le32_u(req + 16);
+        put32_u(resp, SHENG_BATTMGR_OWNER);
+        put32_u(resp + 4, SHENG_BATTMGR_TYPE_REQUEST);
+        put32_u(resp + 8, op);
+        put32_u(resp + 12, prop);
+        put32_u(resp + 16, (op == SHENG_BATTMGR_OP_BATTERY_GET && prop == SHENG_BATTMGR_PROP_CHARGE_CURRENT) ? 3500000u : 0u);
+        put32_u(resp + 20, 0u);
+        const int r = sheng_battmgr_receive(&b, resp, sizeof resp);
+        if (r == BmCycleDone) break;
+        CHECK(r == BmAnswer);
+    }
+    CHECK(b.fcc_acked == 3500000u && b.fcc_timeout_dirty == 0u);
     CHECK(sheng_battmgr_next(&b, req) == 24u &&
           le32_u(req + 16) == SHENG_BATTMGR_PROP_THERMAL_LEVEL && le32_u(req + 20) == 0u);
+    put32_u(resp, SHENG_BATTMGR_OWNER);
+    put32_u(resp + 4, SHENG_BATTMGR_TYPE_REQUEST);
+    put32_u(resp + 8, SHENG_BATTMGR_OP_BATTERY_SET);
     put32_u(resp + 12, SHENG_BATTMGR_PROP_THERMAL_LEVEL);
     put32_u(resp + 16, 0u);
     put32_u(resp + 20, 0u);
