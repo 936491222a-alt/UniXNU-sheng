@@ -1631,7 +1631,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if !inputSources.isSecureEventInputEnabled {
             applyContextKind(.normal)
         }
-        bridge?.clearDirectTouchRect()
 
         guard isVisible else {
             keyView.suspendAudio()
