@@ -15,6 +15,8 @@ REQUIRED_BATTERY_TOKENS = (
     'sheng_charge_hyst_reset_vbus_guard',
     'sheng_charge_hyst_step',
     'suspendDone',
+    'chargeThermalDone && suspendDone',
+    'native_usb_stats[43], __ATOMIC_RELAXED) & 0xffffu',
     'sheng_power_read_charge_hyst_target',
     'sheng_power_read_charge_hyst_band',
     'sheng_power_read_charge_full_once',

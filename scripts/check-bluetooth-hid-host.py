@@ -27,6 +27,7 @@ REQUIRED_BT_TOKENS = (
     'sleepResumeOnWorker',
     'btSleepWake',
     'sheng_bt_sleep_quiesce',
+    'sheng_bt_sleep_resume',
     'powerResult(true,-EAGAIN)',  # PR #260 sleep power-request handling preserved
 )
 
@@ -34,6 +35,14 @@ bt_src = (PACKAGE / 'BluetoothProbe.cpp').read_text(encoding='utf-8')
 missing = [tok for tok in REQUIRED_BT_TOKENS if tok not in bt_src]
 if missing:
     raise SystemExit(f'FAIL bluetooth contract: missing {missing} in BluetoothProbe.cpp')
+
+sleep_src = (PACKAGE / 'ShengSleep.cpp').read_text(encoding='utf-8')
+if sleep_src.count('sheng_bt_sleep_resume()') < 2:
+    raise SystemExit('FAIL bluetooth contract: ShengSleep.cpp must call sheng_bt_sleep_resume() in WillNotSleep and HasPoweredOn')
+
+wifi_src = (PACKAGE / 'WifiProbe.cpp').read_text(encoding='utf-8')
+if '__atomic_store_n(&st[0], r ? (uint32_t)(0x80000000u | (uint32_t)(-r & 0xffff)) : 21u, __ATOMIC_RELEASE)' not in wifi_src:
+    raise SystemExit('FAIL bluetooth contract: WifiProbe.cpp must publish st[0]=21 with __ATOMIC_RELEASE')
 
 diag_src = (PACKAGE / 'BootDiagExport.c').read_text(encoding='utf-8')
 for tok in ('unixnu_bt_coex', 'unixnu_bt_le_min_interval', 'unixnu_bt_coex_diag'):

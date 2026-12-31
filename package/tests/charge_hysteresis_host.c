@@ -509,6 +509,51 @@ static void test_battmgr_end_to_end_coupling(void) {
   CHECK(bm.suspend_wanted == 0 && bm.smart_chg_clear_stage == 1);
 }
 
+/* 9. Regression for native_usb_stats[43] = changes | (errors << 16):
+ *    - high-16-bit error count bumps must NOT trip UCSI storm cooldown;
+ *    - 16-bit wraparound 0xfffe -> 0x0002 (delta=4 < 12) must NOT false-trip;
+ *    - 16-bit wraparound 0xfff8 -> 0x0006 (delta=14 >= 12) MUST trip cooldown. */
+static void test_ucsi_16bit_mask_and_wrap(void) {
+  ShengChargeHyst st;
+  ShengChargeHystOutput out;
+  sheng_charge_hyst_init(&st);
+
+  /* Enter bypass at 80% with packed word (errors=1, changes=0xfffe). */
+  ShengChargeHystInput in = make_in(80, 1u, 1u, 10000u);
+  in.ucsi_valid = 1u;
+  in.ucsi_chg = (1u << 16) | 0xfffeu;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.ucsi_prev == 0xfffeu);
+
+  /* High-16-bit error counter jumps +10 (e.g. dock SET_UOR rejects) while low 16-bit changes stay flat. */
+  in = make_in(80, 1u, 2u, 20000u);
+  in.ucsi_valid = 1u;
+  in.ucsi_chg = (11u << 16) | 0xfffeu;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.guardrail_trips == 0u && st.ucsi_prev == 0xfffeu);
+
+  /* 16-bit wraparound 0xfffe -> 0x0002 (delta = 4 < 12) with another high-16-bit error bump: stays in bypass. */
+  in = make_in(80, 1u, 3u, 30000u);
+  in.ucsi_valid = 1u;
+  in.ucsi_chg = (25u << 16) | 0x0002u;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.guardrail_trips == 0u && st.ucsi_prev == 0x0002u);
+
+  /* Real 16-bit wraparound storm: advance to 0xfff8 (no trip), then wrap to 0x0006 (delta = 14 >= 12) -> cooldown. */
+  sheng_charge_hyst_init(&st);
+  in = make_in(80, 1u, 10u, 100000u);
+  in.ucsi_valid = 1u;
+  in.ucsi_chg = 0xfff8u;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS);
+
+  in = make_in(80, 1u, 11u, 110000u);
+  in.ucsi_valid = 1u;
+  in.ucsi_chg = (3u << 16) | 0x0006u;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_COOLDOWN && st.guardrail_trips == 1u);
+}
+
 int main(void) {
   test_soc_boundaries_and_wide_hysteresis();
   test_sleep_294_synergy();
@@ -518,6 +563,7 @@ int main(void) {
   test_sensor_and_fault_failsafes();
   test_disable_and_custom_targets();
   test_battmgr_end_to_end_coupling();
+  test_ucsi_16bit_mask_and_wrap();
   printf("PASS charge_hysteresis_host: %u checks\n", g_checks);
   return 0;
 }

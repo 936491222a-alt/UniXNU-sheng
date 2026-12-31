@@ -712,6 +712,7 @@ void worker(void *,wait_result_t) {
     }
 }
 extern "C" void sheng_bt_sleep_quiesce(void);
+extern "C" void sheng_bt_sleep_resume(void);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 IOReturn btSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
     switch (message) {
@@ -720,8 +721,7 @@ IOReturn btSleepWake(void *, void *, natural_t message, IOService *, void *, vm_
         break;
     case kIOMessageSystemWillNotSleep:
     case kIOMessageSystemHasPoweredOn:
-        __atomic_store_n(&bt.sleep_requested, 0u, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) wake(nullptr);
+        sheng_bt_sleep_resume();
         break;
     default:
         break;
@@ -740,6 +740,10 @@ extern "C" void sheng_bt_sleep_quiesce(void) {
         if ((int32_t)(__atomic_load_n(&bt.sleep_acked, __ATOMIC_ACQUIRE) - seq) >= 0) break;
         IOSleep(5);
     }
+}
+extern "C" void sheng_bt_sleep_resume(void) {
+    __atomic_store_n(&bt.sleep_requested, 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) wake(nullptr);
 }
 extern "C" size_t sheng_bluetooth_hci_dump(char *out, size_t capacity, uint64_t *cursor) {
     return bt_hci_dump(__atomic_load_n(&hci_trace, __ATOMIC_ACQUIRE), out, capacity, cursor);

@@ -138,6 +138,8 @@ static std::vector<std::string> gOrder;
 static unsigned gPowerKeyPressed = 0;
 static unsigned gKbReconcileCalls = 0;
 static unsigned gBacklightReconcileCalls = 0;
+static unsigned gBtQuiesceCalls = 0;
+static unsigned gBtResumeCalls = 0;
 static uint32_t gBacklightLastGen = 0;
 static uint32_t gFakeWakeGen = 0;
 
@@ -151,7 +153,8 @@ int armcpu_sleep_register_deep(int (*)(void), void (*)(void)) { return 0; }
 int armcpu_sleep_psci_control(int, uint32_t) { return 0; }
 int sheng_buttons_sleep_check(void) { return gPowerKeyPressed ? 1 : 0; }
 void sheng_audio_sleep_quiesce(void) {}
-void sheng_bt_sleep_quiesce(void) {}
+void sheng_bt_sleep_quiesce(void) { ++gBtQuiesceCalls; }
+void sheng_bt_sleep_resume(void) { ++gBtResumeCalls; }
 void sheng_gpu_sleep_quiesce(void) {}
 void sheng_cpufreq_sleep_quiesce(void) {}
 void sheng_wifi_awdl_sleep_quiesce(void) {}
@@ -189,8 +192,10 @@ int main() {
 
     // 1. 30 s WillSleep window + lid open + prepare() + WillNotSleep reconciliation.
     gOrder.clear();
+    gBtQuiesceCalls = 0; gBtResumeCalls = 0;
     sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
     CHECK(sheng_system_sleeping == 1u);
+    CHECK(gBtQuiesceCalls == 1u && gBtResumeCalls == 0u);
     CHECK(gOrder.size() == 2 && gOrder[0] == "dp_quiesce" && gOrder[1] == "standby_quiesce");
     const uint64_t gen1State = __atomic_load_n(&gSleepGenState, __ATOMIC_ACQUIRE);
     CHECK(sheng_sleep_state_active(gen1State) == 1u && sheng_sleep_state_intent(gen1State) == 0u);
@@ -213,6 +218,7 @@ int main() {
     root.userActiveReasons.clear();
     sleepWake(nullptr, nullptr, kIOMessageSystemWillNotSleep, nullptr, nullptr, 0);
     CHECK(sheng_system_sleeping == 0u);
+    CHECK(gBtQuiesceCalls == 1u && gBtResumeCalls == 1u);
     CHECK(__atomic_load_n(&gSleepGenState, __ATOMIC_ACQUIRE) == 0ull);
     CHECK(gKbReconcileCalls == 1u && gBacklightReconcileCalls == 1u && gBacklightLastGen == gStrongFakeWakeGen && gStrongFakeWakeGen == 1u);
     CHECK(root.userActiveReasons.size() == 1 && root.userActiveReasons[0] == "sheng lid");
@@ -234,6 +240,7 @@ int main() {
     restore();
     root.userActiveReasons.clear();
     sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
+    CHECK(gBtQuiesceCalls == 2u && gBtResumeCalls == 2u);
     CHECK(root.userActiveReasons.empty());
 
     // 3. Packed 64-bit gSleepGenState: delayed gen-N CAS cannot overwrite gen-(N+1)'s intent.
@@ -271,6 +278,7 @@ int main() {
     CHECK(gSource == ShengWakeNone);
     root.userActiveReasons.clear();
     sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
+    CHECK(gBtQuiesceCalls == 6u && gBtResumeCalls == 6u);
     CHECK(root.userActiveReasons.empty());
 
     // 5. WakeOnClamshell=0 suppresses lid intent, masks lid IRQ, rejects lid shouldWake, and skips lid userActive,

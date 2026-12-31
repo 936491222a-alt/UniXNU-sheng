@@ -469,10 +469,11 @@ static inline void sheng_charge_hyst_step(ShengChargeHyst *st,
                 }
                 uint32_t ucsi_delta = 0u;
                 if (in->ucsi_valid) {
-                    if (st->ucsi_prev_valid && in->ucsi_chg >= st->ucsi_prev) {
-                        ucsi_delta = in->ucsi_chg - st->ucsi_prev;
+                    const uint32_t ucsi_cur = in->ucsi_chg & 0xffffu;
+                    if (st->ucsi_prev_valid) {
+                        ucsi_delta = (uint32_t)((ucsi_cur - st->ucsi_prev) & 0xffffu);
                     }
-                    st->ucsi_prev = in->ucsi_chg;
+                    st->ucsi_prev = ucsi_cur;
                     st->ucsi_prev_valid = 1u;
                 } else {
                     st->ucsi_prev_valid = 0u;
@@ -520,7 +521,7 @@ static inline void sheng_charge_hyst_step(ShengChargeHyst *st,
             st->enters++;
             st->last_guard_cycle = in->cycle_seq;
             st->last_guard_ms = in->now_ms;
-            st->ucsi_prev = in->ucsi_chg;
+            st->ucsi_prev = in->ucsi_chg & 0xffffu;
             st->ucsi_prev_valid = in->ucsi_valid ? 1u : 0u;
             out->state = SHENG_CH_STATE_BYPASS;
             out->cmd_limit_pct = SHENG_CH_BYPASS_CMD_PCT;
