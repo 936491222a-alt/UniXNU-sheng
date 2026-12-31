@@ -70,6 +70,7 @@ static uint32_t smart_chg_payload(const ShengBattmgr *b, int8_t action)
 
 static void check_fcc_verify(ShengBattmgr *b);
 static void check_charge_limit(ShengBattmgr *b);
+static void queue_refresh(ShengBattmgr *b, int slow, int reset_tries);
 
 void sheng_battmgr_init(ShengBattmgr *b)
 {
@@ -123,6 +124,7 @@ void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct)
     b->charge_limit_faulted = 0;
     if (limit_pct == 0u) {
         b->smart_chg_clear_rounds = 0;
+        b->smart_chg_clear_alt = 0;
         b->smart_chg_clear_backoff = 0;
         if (b->suspend_wanted == 0) {
             if (b->smart_chg_clear_stage == 0) b->smart_chg_clear_stage = 1;
@@ -147,6 +149,7 @@ void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct)
         b->smart_chg_clear_unconfirmed = 0;
         b->smart_chg_clear_backoff = 0;
         b->smart_chg_clear_rounds = 0;
+        b->smart_chg_clear_alt = 0;
         if (b->cycles_done > 0) {
             b->suspend_wanted = 1;
             b->suspend_acked = -1;
@@ -200,6 +203,15 @@ void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua)
 {
     if (!b) return;
     if (fcc_ua == 0u) {
+        /* If an active FCC derate (lower than acked/default or awaiting read-back verification) is
+         * cancelled to 0 (e.g. degraded wake before valid temperature arrives), latch fcc_derate_guard
+         * so 0x70 bypass release stays fail-closed until a fresh valid thermal/FCC target is confirmed. */
+        const int unconfirmed_derate =
+            b->fcc_verify_pending > 0u ||
+            (b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked &&
+             ((b->fcc_acked != 0u && b->fcc_wanted < b->fcc_acked) ||
+              (b->fcc_acked == 0u && b->fcc_wanted < SHENG_BATTMGR_FCC_DEFAULT_UA)));
+        if (unconfirmed_derate) b->fcc_derate_guard = 1u;
         b->fcc_wanted = 0u;
         b->fcc_tries = 0;
         b->fcc_verify_pending = 0;
@@ -211,6 +223,11 @@ void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua)
     b->fcc_wanted = fcc_ua;
     b->fcc_tries = 0;
     b->fcc_verify_pending = 0;
+}
+
+void sheng_battmgr_clear_fcc_derate_guard(ShengBattmgr *b)
+{
+    if (b) b->fcc_derate_guard = 0u;
 }
 
 int sheng_battmgr_busy(const ShengBattmgr *b)
@@ -230,11 +247,19 @@ int sheng_battmgr_suspend_settled(const ShengBattmgr *b)
     const int fcc_derate_pending = b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked &&
         ((b->fcc_acked != 0u && b->fcc_wanted < b->fcc_acked) ||
          (b->fcc_acked == 0u && b->fcc_wanted < SHENG_BATTMGR_FCC_DEFAULT_UA));
-    if (b->suspend_wanted == 0 && fcc_derate_pending) {
-        return fcc_gave_up ? BmSleepDegraded : BmSleepPending;
+    if (b->suspend_wanted == 0 && (fcc_derate_pending || b->fcc_derate_guard)) {
+        if (fcc_derate_pending) return fcc_gave_up ? BmSleepDegraded : BmSleepPending;
+        return (b->fcc_in_flight != 0u || fcc_verifying ||
+                (b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked && b->fcc_tries < 3u))
+               ? BmSleepPending : BmSleepDegraded;
     }
     if (b->suspend_wanted >= 0) {
         return b->suspend_tries >= SHENG_BATTMGR_SUSPEND_MAX_TRIES ? BmSleepDegraded : BmSleepPending;
+    }
+    if (b->smart_chg_hw_unknown) {
+        const int readback_in_progress =
+            (b->cursor != NO_CYCLE && b->cursor <= BmSmartChg) || b->refresh_wanted != 0u;
+        return readback_in_progress ? BmSleepPending : BmSleepDegraded;
     }
     if (b->smart_chg_clear_unconfirmed) return BmSleepDegraded;
     return BmSleepConfirmed;
@@ -286,16 +311,29 @@ static void advance(ShengBattmgr *b)
     skip_to_wanted(b);
 }
 
-void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
+/* refresh_wanted encoding: 0 none, 1 internal/notification fast (never resets write tries),
+ * 2 explicit fast, 3 explicit slow. */
+static void queue_refresh(ShengBattmgr *b, int slow, int reset_tries)
 {
-    if (b->cursor != NO_CYCLE) {b->refresh_wanted = 1 + (slow != 0); return;}
-    b->keyboard_tries = 0;  /* periodic cycles retry an unacknowledged state, at most three sends per cycle */
-    b->thermal_tries = 0;
-    if (!b->fcc_verify_pending) b->fcc_tries = 0;
+    if (b->cursor != NO_CYCLE) {
+        const uint32_t want = slow ? 3u : (reset_tries ? 2u : 1u);
+        if (want > b->refresh_wanted) b->refresh_wanted = want;
+        return;
+    }
+    if (reset_tries) {
+        b->keyboard_tries = 0;  /* periodic cycles retry an unacknowledged state, at most three sends per cycle */
+        b->thermal_tries = 0;
+        if (!b->fcc_verify_pending) b->fcc_tries = 0;
+    }
     b->slow_due = slow || !(b->valid & (UINT64_C(1) << BmFull));
     b->cursor = 0;
     b->in_flight = 0;
     skip_to_wanted(b);
+}
+
+void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
+{
+    queue_refresh(b, slow != 0, 1);
 }
 
 uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_BYTES])
@@ -323,9 +361,11 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
     const int raising_thermal_due = thermal_due && b->thermal_wanted > 0 &&
         (b->thermal_acked < 0 || b->thermal_wanted > b->thermal_acked);
     const int hold_thermal_for_fcc = thermal_due && lowering_thermal && fcc_lower_pending;
-    /* Never release hardware bypass (0x70 disable) while a stricter FCC derating or higher thermal
-     * throttle is still pending; if lowering FCC fails, stay fail-closed in bypass while hot. */
-    const int hold_suspend_release = (b->suspend_wanted == 0) && (fcc_derate_pending || raising_thermal_due);
+    /* Never release hardware bypass (0x70 disable) while a stricter FCC derating, an unconfirmed
+     * post-wake FCC derate guard, or a higher thermal throttle is still pending; if lowering FCC
+     * fails, stay fail-closed in bypass while hot. */
+    const int hold_suspend_release = (b->suspend_wanted == 0) &&
+        (fcc_derate_pending || b->fcc_derate_guard || raising_thermal_due);
     if (b->suspend_wanted >= 0 && b->suspend_wanted != b->suspend_acked &&
         b->suspend_tries < SHENG_BATTMGR_SUSPEND_MAX_TRIES && !hold_suspend_release) {
         if (b->suspend_wanted == 1 && b->smart_chg_mode == 0) b->smart_chg_mode = 1;
@@ -434,7 +474,8 @@ static void smart_chg_give_up_clear(ShengBattmgr *b)
     if (backoff > SHENG_BATTMGR_CLEAR_BACKOFF_MAX_CYCLES)
         backoff = SHENG_BATTMGR_CLEAR_BACKOFF_MAX_CYCLES;
     b->smart_chg_clear_backoff = (uint8_t)backoff;
-    b->smart_chg_clear_stage = (b->smart_chg_clear_rounds & 1u) ? 2u : 1u;
+    b->smart_chg_clear_alt ^= 1u;
+    b->smart_chg_clear_stage = b->smart_chg_clear_alt ? 2u : 1u;
 }
 
 /* After a cycle: if a prior FCC request timed out, require BmChargeCurrent read-back <= fcc_wanted
@@ -457,6 +498,7 @@ static void check_fcc_verify(ShengBattmgr *b)
     if (read_ok && rb_raw > 0 && (uint32_t)rb_raw <= b->fcc_wanted) {
         b->fcc_acked = b->fcc_wanted;
         b->fcc_timeout_dirty = 0u;
+        b->fcc_derate_guard = 0u;
     } else {
         b->fcc_acked = 0u;
         b->errors++;
@@ -475,6 +517,7 @@ static void check_charge_limit(ShengBattmgr *b)
                 b->smart_chg_clear_unconfirmed = 0;
                 b->smart_chg_clear_backoff = 0;
                 b->smart_chg_clear_rounds = 0;
+                b->smart_chg_clear_alt = 0;
                 b->charge_suspended_by_us = 0;
                 b->smart_chg_applied_pct = 0;
                 b->smart_chg_mode = 0;
@@ -543,6 +586,7 @@ static void check_charge_limit(ShengBattmgr *b)
                 b->smart_chg_clear_unconfirmed = 0;
                 b->smart_chg_clear_backoff = 0;
                 b->smart_chg_clear_rounds = 0;
+                b->smart_chg_clear_alt = 0;
                 b->suspend_tries = 0;
                 if (b->suspend_wanted == 0) b->suspend_wanted = -1;
             } else if (read_ok && rb != 0u && b->smart_chg_clear_stage < 2) {
@@ -573,6 +617,7 @@ static void check_charge_limit(ShengBattmgr *b)
             b->smart_chg_clear_unconfirmed = 0;
             b->smart_chg_clear_backoff = 0;
             b->smart_chg_clear_rounds = 0;
+            b->smart_chg_clear_alt = 0;
             b->charge_suspended_by_us = 0;
             b->smart_chg_applied_pct = 0;
             b->smart_chg_mode = 0;
@@ -638,12 +683,15 @@ static int finish(ShengBattmgr *b)
     b->cursor = NO_CYCLE;
     b->cycles_done++;
     check_limit(b);
+    const int was_verifying_fcc = b->fcc_verify_pending == 1u;
     check_fcc_verify(b);
+    const int fcc_verify_failed_now = was_verifying_fcc && b->fcc_wanted != 0u && b->fcc_acked != b->fcc_wanted;
     check_charge_limit(b);
     if (b->refresh_wanted) {
-        const int slow = b->refresh_wanted == 2;
+        const int slow = b->refresh_wanted >= 3u;
+        const int reset_tries = b->refresh_wanted >= 2u && !fcc_verify_failed_now;
         b->refresh_wanted = 0;
-        sheng_battmgr_refresh(b, slow);
+        queue_refresh(b, slow, reset_tries);
     }
     return 1;
 }
@@ -686,7 +734,8 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     const uint32_t type = le32(data + 4), opcode = le32(data + 8);
     if (opcode == SHENG_BATTMGR_OP_NOTIFICATION) {
         b->notifications++;
-        sheng_battmgr_refresh(b, 0);
+        /* Notification-driven refresh must never reset bounded write retry counters (e.g. fcc_tries). */
+        queue_refresh(b, 0, 0);
         return BmNotified;
     }
     if (type != SHENG_BATTMGR_TYPE_REQUEST) {b->ignored++; return BmIgnored;}
@@ -720,7 +769,7 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
                     const int passed_field = b->cursor != NO_CYCLE && b->cursor > BmSmartChg;
                     b->suspend_verify_pending = passed_field ? 2 : 1;
                     if (b->cursor == NO_CYCLE || passed_field)
-                        sheng_battmgr_refresh(b, 0);  /* read BmSmartChg back after this write */
+                        queue_refresh(b, 0, 0);  /* read BmSmartChg back after this write without resetting write tries */
                 } else {
                     b->suspend_acked = -1;
                     if (sent == 1) b->smart_chg_applied_pct = (uint8_t)(sent_val >> 16);
@@ -779,10 +828,11 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
                         const int passed_field = b->cursor != NO_CYCLE && b->cursor > BmChargeCurrent;
                         b->fcc_verify_pending = passed_field ? 2u : 1u;
                         if (b->cursor == NO_CYCLE || passed_field)
-                            sheng_battmgr_refresh(b, 0);
+                            queue_refresh(b, 0, 0);
                     }
                 } else {
                     b->fcc_acked = sent_fcc;
+                    if (b->fcc_wanted == sent_fcc) b->fcc_derate_guard = 0u;
                 }
             } else {
                 b->errors++;
