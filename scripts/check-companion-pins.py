@@ -82,12 +82,12 @@ git() {{
   if [ "$1" = "ls-remote" ]; then
     # Paired branch lookup (--heads)
     if [ "$2" = "--heads" ] && [ "$3" = "https://github.com/UniXNU/UniXNU.git" ] && [ "$4" = "refs/heads/feat/paired" ]; then
-      printf '%s\trefs/heads/feat/paired\n' "$PAIRED_SHA"
+      printf '%s\\trefs/heads/feat/paired\\n' "$PAIRED_SHA"
       return 0
     fi
     # Explicit override lookup (branch/tag)
     if [ "$2" = "https://github.com/UniXNU/UniXNU.git" ] && [ "$3" = "refs/heads/main" ]; then
-      printf '%s\trefs/heads/main\n' "$OVERRIDE_SHA"
+      printf '%s\\trefs/heads/main\\n' "$OVERRIDE_SHA"
       return 0
     fi
   fi
@@ -97,8 +97,8 @@ validate_ref() {{
   local name="$1"
   local val="$2"
   [ -z "$val" ] && return 0
-  if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]] || \
-     ! [[ "$val" =~ ^[A-Za-z0-9._/-]+$ ]] || \
+  if [[ "$val" == *$'\\n'* || "$val" == *$'\\r'* ]] || \\
+     ! [[ "$val" =~ ^[A-Za-z0-9._/-]+$ ]] || \\
      [[ "$val" == -* || "$val" == /* || "$val" == */ || "$val" == *//* || "$val" == *..* ]]; then
     return 1
   fi
@@ -114,10 +114,10 @@ resolve_ref() {{
       return
     fi
     if [[ "$override" =~ ^[0-9A-Fa-f]{{40}}$ ]]; then
-      printf '%s\n' "$override" | tr '[:upper:]' '[:lower:]'
+      printf '%s\\n' "$override" | tr '[:upper:]' '[:lower:]'
       return
     fi
-    sha=$(git ls-remote "https://github.com/$repo.git" "refs/heads/$override" "refs/tags/$override^{{}}" "refs/tags/$override" 2>/dev/null | \
+    sha=$(git ls-remote "https://github.com/$repo.git" "refs/heads/$override" "refs/tags/$override^{{}}" "refs/tags/$override" 2>/dev/null | \\
       awk -v ref="$override" '
         $2 == "refs/heads/" ref {{ h=$1 }}
         $2 == "refs/tags/" ref "^{{}}" {{ pt=$1 }}
