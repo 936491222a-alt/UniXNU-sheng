@@ -236,6 +236,10 @@ public final class OPDKeyStrokeStateMachine {
             }
         }
     }
+    /// Live host-supplied security predicate (e.g. IsSecureEventInputEnabled() || geteuid() < 500)
+    /// checked BEFORE any character is ever recorded into `typedBuffer`, closing races when
+    /// focus changes into a password field without a FocusMonitor callback.
+    public var liveSecureInputCheck: (() -> Bool)?
 
     private var lastSpaceCommitTime: Double = -10.0
     private var lastCommittedWasWordChar: Bool = false
@@ -245,8 +249,16 @@ public final class OPDKeyStrokeStateMachine {
         self.config = config
     }
 
+    private var isLiveSecureOrPassword: Bool {
+        isPasswordField || (liveSecureInputCheck?() ?? false)
+    }
+
+    private var isBufferRecordingForbidden: Bool {
+        isLiveSecureOrPassword || isChineseActive
+    }
+
     private var englishErgonomicsAllowed: Bool {
-        !isChineseActive && !isTerminalOrCode && !isPasswordField
+        !isChineseActive && !isTerminalOrCode && !isLiveSecureOrPassword
     }
 
     public func setLayerIsNonLetters(_ nonLetters: Bool) {
@@ -260,7 +272,7 @@ public final class OPDKeyStrokeStateMachine {
     }
 
     public func setExternalContext(_ text: String) {
-        if isPasswordField {
+        if isBufferRecordingForbidden {
             clearContext()
             return
         }
@@ -273,7 +285,7 @@ public final class OPDKeyStrokeStateMachine {
     }
 
     public func replaceTrailingContext(deleteCount: Int, replacement: String) {
-        if isPasswordField {
+        if isBufferRecordingForbidden {
             clearContext()
             return
         }
@@ -320,6 +332,9 @@ public final class OPDKeyStrokeStateMachine {
         preResolvedKey: OPDEngineKeyRect? = nil
     ) -> [OPDEngineAction] {
         var actions: [OPDEngineAction] = []
+        if isBufferRecordingForbidden {
+            clearContext()
+        }
 
         let hitOpt = preResolvedKey ?? OPDDynamicHitTester.hitTest(point: point, keys: keys, recentContext: typedBuffer, config: config)
 
@@ -492,10 +507,15 @@ public final class OPDKeyStrokeStateMachine {
 
     private func commitKey(_ key: OPDEngineKeyRect, isFlick: Bool, timestamp: Double) -> [OPDEngineAction] {
         var actions: [OPDEngineAction] = []
+        let forbidBuffer = isBufferRecordingForbidden
+        if forbidBuffer {
+            clearContext()
+        }
 
         if key.isSpace {
             if config.enableDoubleSpacePeriod &&
                englishErgonomicsAllowed &&
+               !forbidBuffer &&
                lastCommittedWasWordChar &&
                (timestamp - lastSpaceCommitTime) <= config.doubleSpacePeriodMaxGapSec &&
                typedBuffer.hasSuffix(" ") {
@@ -509,7 +529,7 @@ public final class OPDKeyStrokeStateMachine {
                     actions.append(.requestAutoCapitalize(true))
                 }
             } else {
-                if !isPasswordField {
+                if !forbidBuffer {
                     typedBuffer.append(" ")
                 }
                 lastSpaceCommitTime = timestamp
@@ -524,7 +544,7 @@ public final class OPDKeyStrokeStateMachine {
         }
 
         if key.isReturn {
-            if !isPasswordField {
+            if !forbidBuffer {
                 typedBuffer.append("\n")
             }
             lastCommittedWasWordChar = false
@@ -539,7 +559,7 @@ public final class OPDKeyStrokeStateMachine {
         }
 
         if isFlick, let fc = key.flickChar {
-            if !isPasswordField {
+            if !forbidBuffer {
                 typedBuffer.append(fc)
                 lastCommittedWasWordChar = fc.first?.isLetter == true || fc.first?.isNumber == true
             } else {
@@ -553,7 +573,7 @@ public final class OPDKeyStrokeStateMachine {
 
         let upper = key.isLetter && shiftEngaged && !isChineseActive
         let emitted = upper ? key.primaryChar.uppercased() : key.primaryChar
-        if !isPasswordField {
+        if !forbidBuffer {
             typedBuffer.append(emitted)
             lastCommittedWasWordChar = key.isLetter || (key.primaryChar.first?.isNumber == true)
         } else {

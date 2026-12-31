@@ -520,13 +520,12 @@ static void test_wake_missing_battery_temp_no_false_release(void) {
     const uint32_t prev_fcc = out.fcc_ua;
 
     /* Simulated wake tick: battery_mc missing, board ADC valid, wake force-push pending. */
-    int wake_force_push_pending = 1;
+    uint8_t wake_force_push_pending = 1u;
     in.battery_mc = SHENG_CT_TEMP_NONE;
     sheng_ct_step(&st, &in, &out);
     CHECK(out.virtual_mc == SHENG_CT_TEMP_NONE && out.write_due == 0u);
-    int have_valid_out = (in.external != 0u && out.virtual_mc != SHENG_CT_TEMP_NONE);
-    int must_push = out.write_due || (wake_force_push_pending && have_valid_out);
-    CHECK(!have_valid_out && !must_push && wake_force_push_pending == 1);
+    CHECK(sheng_ct_should_push(in.external, &out, 1, &wake_force_push_pending) == 0);
+    CHECK(wake_force_push_pending == 1u);
 
     /* Next tick: battery_mc recovers at same temperature -> target unchanged (write_due==0),
      * yet pending wake force-push now fires with the real throttled limits and clears pending. */
@@ -534,11 +533,19 @@ static void test_wake_missing_battery_temp_no_false_release(void) {
     sheng_ct_step(&st, &in, &out);
     CHECK(out.virtual_mc != SHENG_CT_TEMP_NONE && out.write_due == 0u);
     CHECK(out.thermal_level == prev_lvl && out.fcc_ua == prev_fcc);
-    have_valid_out = (in.external != 0u && out.virtual_mc != SHENG_CT_TEMP_NONE);
-    must_push = out.write_due || (wake_force_push_pending && have_valid_out);
-    CHECK(have_valid_out && must_push);
-    if (have_valid_out) wake_force_push_pending = 0;
-    CHECK(wake_force_push_pending == 0);
+    CHECK(sheng_ct_should_push(in.external, &out, 0, &wake_force_push_pending) == 1);
+    CHECK(wake_force_push_pending == 0u);
+
+    /* Subsequent unchanged tick does not re-push once pending is cleared. */
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.write_due == 0u);
+    CHECK(sheng_ct_should_push(in.external, &out, 0, &wake_force_push_pending) == 0);
+
+    /* Unplug still pushes release via out.write_due even though external==0 and virtual_mc==TEMP_NONE. */
+    in.external = 0u;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.write_due == 1u && out.virtual_mc == SHENG_CT_TEMP_NONE);
+    CHECK(sheng_ct_should_push(in.external, &out, 0, &wake_force_push_pending) == 1);
 }
 
 int main(void) {
