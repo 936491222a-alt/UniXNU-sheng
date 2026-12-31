@@ -120,7 +120,7 @@ static void test_sleep_294_synergy(void) {
   in.sleeping = 1u;
   in.soc_pct = 81; /* Even if a stale/late sample arrives while sleeping, do not toggle 0x70 during sleep entry. */
   sheng_charge_hyst_step(&st, &in, &out);
-  CHECK(out.state == SHENG_CH_STATE_CHARGING && out.cmd_limit_pct == 0u);
+  CHECK(out.state == SHENG_CH_STATE_CHARGING && out.cmd_limit_pct == 0u && out.allow_thermal_bypass == 0u);
 
   /* On wake (HasPoweredOn), fresh 82% immediately engages deep bypass. */
   in.sleeping = 0u;
@@ -312,6 +312,36 @@ static void test_pd_vbus_and_ucsi_guardrail(void) {
     sheng_charge_hyst_step(&st, &in, &out);
     CHECK(out.state == SHENG_CH_STATE_BYPASS && st.guardrail_trips == 0u);
   }
+
+  /* Swapping from 9V PD to 5V-only PD across sleep (with reset_vbus_guard on wake/replug) must NOT false-trip. */
+  sheng_charge_hyst_init(&st);
+  in = make_in(82, 1u, 1u, 10000u);
+  in.usb_mv = 8720;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.pd_high_vbus_seen == 1u);
+  in.sleeping = 1u;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS);
+  /* Wake on a 5V-only PD charger without an intermediate unplugged cycle: */
+  sheng_charge_hyst_reset_vbus_guard(&st);
+  in.sleeping = 0u;
+  in.usb_mv = 5000;
+  for (uint32_t c = 2u; c <= 5u; ++c) {
+    in.cycle_seq = c;
+    in.now_ms = (uint64_t)c * 10000u;
+    sheng_charge_hyst_step(&st, &in, &out);
+    CHECK(out.state == SHENG_CH_STATE_BYPASS && st.pd_high_vbus_seen == 0u && st.guardrail_trips == 0u);
+  }
+  /* Still on a 9V PD charger after wake: first 8720 mV sample re-arms pd_high_vbus_seen and real sag still trips. */
+  in.cycle_seq = 6u; in.now_ms = 60000u; in.usb_mv = 8720;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.pd_high_vbus_seen == 1u);
+  in.cycle_seq = 7u; in.now_ms = 70000u; in.usb_mv = 4620;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.low_vbus_streak == 1u);
+  in.cycle_seq = 8u; in.now_ms = 80000u; in.usb_mv = 4620;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_COOLDOWN && st.guardrail_trips == 1u);
 }
 
 /* 6. Sensor anomalies, ADSP fault, missing battery, and freeze temp fail-safes. */

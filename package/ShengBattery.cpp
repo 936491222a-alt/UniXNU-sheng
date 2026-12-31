@@ -211,7 +211,10 @@ class ShengBattery : public IOPMPowerSource {
             (bm.fcc_acked == 0u || bm.fcc_wanted < bm.fcc_acked) && fccGaveUp;
         const bool thermalDone = bm.thermal_wanted < 0 || bm.thermal_wanted == bm.thermal_acked ||
             (bm.thermal_in_flight < 0 && bm.thermal_tries >= 3) || thermalHeldForFcc;
-        if (!systemSleeping || !wasUp || !chargeThermalEnabled || lastExternal != 1 || (fccDone && thermalDone)) {
+        const bool suspendDone = bm.suspend_wanted < 0 || bm.suspend_wanted == bm.suspend_acked ||
+            (bm.suspend_in_flight < 0 && bm.suspend_tries >= SHENG_BATTMGR_SUSPEND_MAX_TRIES);
+        if (!systemSleeping || !wasUp || !chargeThermalEnabled || lastExternal != 1 ||
+            (fccDone && thermalDone && suspendDone)) {
             __atomic_store_n(&sleepSettledSeq, pendingSleepSeq, __ATOMIC_RELEASE);
             pendingSleepSeq = 0;
         }
@@ -248,6 +251,7 @@ class ShengBattery : public IOPMPowerSource {
         if (!cableKnown || generation != cableGeneration) {
             cableKnown = true; cableGeneration = generation; usbDisconnected = false;
             sheng_charge_auth_reconnect(&auth, now);
+            sheng_charge_hyst_reset_vbus_guard(&chargeHyst);
             authTimer->cancelTimeout();
             sheng_battmgr_refresh(&bm, 1);
         }
@@ -678,6 +682,11 @@ class ShengBattery : public IOPMPowerSource {
             __atomic_compare_exchange_n(&sheng_charge_full_once, &expected, 0u, false,
                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED);
         }
+        /* Allow explicit Plan B disable (target=0) to clear a latched ShengBattmgr fault even when
+         * bm.charge_limit_pct is already 0 (e.g. after smart_chg_give_up_clear). */
+        if (hystTarget == 0u && bm.charge_limit_pct == 0u && bm.charge_limit_faulted != 0u && bm.suspend_in_flight < 0) {
+            bm.charge_limit_faulted = 0u;
+        }
         lastHystOut = hout;
 
         const uint32_t userLimit = sheng_power_read_charge_limit();
@@ -793,6 +802,18 @@ class ShengBattery : public IOPMPowerSource {
         if (symbol && str) setPSProperty(symbol, str);
         OSSafeReleaseNULL(str); OSSafeReleaseNULL(symbol);
     }
+    void publishChargeHystProperties() {
+        static const char kPlanBName[] SHENG_BAT_DC = "kernel-hysteresis-v1";
+        static const char kPlanOff[] SHENG_BAT_DC = "off";
+        string("UnixnuChargeLimitPlan", lastHystOut.plan_b_active ? kPlanBName : kPlanOff);
+        flag("UnixnuChargePlanBActive", lastHystOut.plan_b_active != 0);
+        flag("UnixnuChargeHystEnabled", lastHystOut.plan_b_active != 0);
+        string("UnixnuChargeHystState", sheng_ch_state_name(lastHystOut.state));
+        number("UnixnuChargeHystTarget", lastHystOut.enter_pct);
+        number("UnixnuChargeHystExit", lastHystOut.exit_pct);
+        number("UnixnuChargeHystBypassCmd", lastHystEffectiveCmd);
+        flag("UnixnuChargeFullOnce", sheng_power_read_charge_full_once() != 0);
+    }
     void recordRaw() {
         static const int fields[8] = {BmCapacity, BmGauge1Remaining, BmGauge1Full, BmGauge2Remaining, BmGauge2Full, BmTemperature, BmCurrent, -1};
         for (unsigned i = 0; i < 7; ++i) native_battery_raw[i] = (bm.valid >> fields[i]) & 1u ? bm.value[fields[i]] : -999999;
@@ -889,16 +910,7 @@ class ShengBattery : public IOPMPowerSource {
         string(kIOPMPSBatteryHealthKey, s.health_good ? "Good" : "Check Battery");
         number("PermanentFailureStatus", 0);
         // Plan B kernel wide-hysteresis status & Plan A mutual-exclusion handshake properties.
-        static const char kPlanBName[] SHENG_BAT_DC = "kernel-hysteresis-v1";
-        static const char kPlanOff[] SHENG_BAT_DC = "off";
-        string("UnixnuChargeLimitPlan", lastHystOut.plan_b_active ? kPlanBName : kPlanOff);
-        flag("UnixnuChargePlanBActive", lastHystOut.plan_b_active != 0);
-        flag("UnixnuChargeHystEnabled", lastHystOut.plan_b_active != 0);
-        string("UnixnuChargeHystState", sheng_ch_state_name(lastHystOut.state));
-        number("UnixnuChargeHystTarget", lastHystOut.enter_pct);
-        number("UnixnuChargeHystExit", lastHystOut.exit_pct);
-        number("UnixnuChargeHystBypassCmd", lastHystEffectiveCmd);
-        flag("UnixnuChargeFullOnce", sheng_power_read_charge_full_once() != 0);
+        publishChargeHystProperties();
         if (s.max_capacity_percent > 0) number("MaximumCapacityPercent", s.max_capacity_percent);
         number("InstantAmperage", s.current_ma);
         if (s.temperature_valid) number("Temperature", s.temperature);
@@ -983,8 +995,12 @@ class ShengBattery : public IOPMPowerSource {
         if (chargeThermalEnabled && s.external_known) {
             const bool ext = s.external != 0;
             if (change == BmPowerConnected || change == BmPowerDisconnected || (ext && !chargeThermal.active)) {
+                const uint8_t prevState = lastHystOut.state;
+                const uint32_t prevCmd = lastHystEffectiveCmd;
                 stepChargeThermal(ext);
                 syncChargeLimit();
+                if (lastHystOut.state != prevState || lastHystEffectiveCmd != prevCmd)
+                    publishChargeHystProperties();
             }
             updateChargeThermalTimer(ext);
             if (change != BmPowerSame && refresh) refresh->setTimeoutMS(refreshIntervalMs());
@@ -1157,6 +1173,9 @@ class ShengBattery : public IOPMPowerSource {
                 self->systemSleeping = false;
                 self->lastCtMs = 0;
                 self->pendingSleepSeq = 0;
+                /* Reset VBUS sag memory on wake so a charger swap during sleep (9V PD -> 5V PD)
+                 * cannot inherit stale pd_high_vbus_seen and false-trip cooldown. */
+                sheng_charge_hyst_reset_vbus_guard(&self->chargeHyst);
                 if (self->wasUp) {
                     if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)
                         self->auth.due_ms = chargeNowMs();
@@ -1291,6 +1310,16 @@ public:
         if (PE_parse_boot_argn(kArgChargeHystBand, &chargeHystBandArg, sizeof chargeHystBandArg)) {
             if (&sheng_charge_hyst_band)
                 __atomic_store_n(&sheng_charge_hyst_band, sheng_ch_sanitize_band(chargeHystBandArg), __ATOMIC_RELEASE);
+        }
+        {
+            const uint32_t initTarget = sheng_ch_sanitize_target(sheng_power_read_charge_hyst_target());
+            const uint32_t initBand = sheng_ch_sanitize_band(sheng_power_read_charge_hyst_band());
+            native_charge_hyst_stats[0] = initTarget != 0u ? 1 : 0;
+            native_charge_hyst_stats[2] = (int32_t)initTarget;
+            native_charge_hyst_stats[3] = (int32_t)sheng_ch_compute_exit_pct(initTarget, initBand);
+            native_charge_hyst_stats[6] = -1;
+            native_charge_hyst_stats[14] = (int32_t)initBand;
+            native_charge_hyst_stats[15] = 1;
         }
         uint32_t authentication = 1;
         PE_parse_boot_argn("charge-auth", &authentication, sizeof authentication);

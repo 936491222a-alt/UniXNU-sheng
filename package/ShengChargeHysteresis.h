@@ -183,6 +183,14 @@ static inline void sheng_charge_hyst_init(ShengChargeHyst *st)
     st->failsafe_trips = 0u;
 }
 
+static inline void sheng_charge_hyst_reset_vbus_guard(ShengChargeHyst *st)
+{
+    if (!st) return;
+    st->pd_high_vbus_seen = 0u;
+    st->low_vbus_streak = 0u;
+    st->ucsi_prev_valid = 0u;
+}
+
 static inline void sheng_charge_hyst_step(ShengChargeHyst *st,
                                           const ShengChargeHystInput *in,
                                           ShengChargeHystOutput *out)
@@ -278,6 +286,9 @@ static inline void sheng_charge_hyst_step(ShengChargeHyst *st,
         } else {
             out->state = SHENG_CH_STATE_CHARGING;
             out->cmd_limit_pct = 0u;
+            /* Suppress software thermal_bypass_v2 during sleep so #294 sleep fast charge
+             * cannot remain latched at 60% after skin cools; ADSP JEITA + CHG_ONLY protect cells. */
+            out->allow_thermal_bypass = 0u;
         }
         st->last_state = out->state;
         st->last_cmd_pct = (uint8_t)out->cmd_limit_pct;
