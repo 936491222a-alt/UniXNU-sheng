@@ -194,6 +194,7 @@ class ShengBattery : public IOPMPowerSource {
     uint64_t powerStateConsumed = 0;
     uint64_t pendingSleepSeq = 0;
     volatile uint64_t sleepSettledSeq = 0;
+    volatile uint32_t sleepDegradedRecoveryPending = 0;
 
     uint64_t publishPowerEvent(bool sleeping) {
         uint64_t cur = __atomic_load_n(&powerStateDesired, __ATOMIC_RELAXED);
@@ -208,9 +209,27 @@ class ShengBattery : public IOPMPowerSource {
 
     void markSleepSettledIfReady() {
         if (!pendingSleepSeq) return;
-        const bool settled = !systemSleeping || !wasUp ||
-            sheng_battmgr_sleep_settled(&bm, chargeThermalEnabled ? 1 : 0, lastExternal == 1 ? 1 : 0) != 0;
-        if (settled) {
+        int state = BmSleepConfirmed;
+        if (systemSleeping) {
+            if (!wasUp) {
+                state = (bm.charge_suspended_by_us || bm.smart_chg_clear_unconfirmed ||
+                         bm.smart_chg_hw_unknown || bm.suspend_wanted >= 0)
+                        ? BmSleepDegraded : BmSleepConfirmed;
+            } else {
+                state = sheng_battmgr_sleep_settled(&bm, chargeThermalEnabled ? 1 : 0,
+                                                    lastExternal == 1 ? 1 : 0);
+            }
+        }
+        if (state != BmSleepPending) {
+            if (state == BmSleepDegraded) {
+                __atomic_store_n(&sleepDegradedRecoveryPending, 1u, __ATOMIC_RELEASE);
+                IOLog("sheng battery: WillSleep settled DEGRADED (seq=%llu unconf=%u hw_unk=%u fault=%u fcc=%u/%u)\n",
+                      (unsigned long long)pendingSleepSeq,
+                      (unsigned)bm.smart_chg_clear_unconfirmed,
+                      (unsigned)bm.smart_chg_hw_unknown,
+                      (unsigned)bm.charge_limit_faulted,
+                      (unsigned)bm.fcc_wanted, (unsigned)bm.fcc_acked);
+            }
             __atomic_store_n(&sleepSettledSeq, pendingSleepSeq, __ATOMIC_RELEASE);
             pendingSleepSeq = 0;
         }
@@ -237,7 +256,8 @@ class ShengBattery : public IOPMPowerSource {
                 IOSleep(5);
             }
             if (!settled) {
-                IOLog("sheng battery: WillSleep settle timeout after 2500ms (seq=%llu)\n",
+                __atomic_store_n(&self->sleepDegradedRecoveryPending, 1u, __ATOMIC_RELEASE);
+                IOLog("sheng battery: WillSleep settle DEGRADED timeout after 2500ms (seq=%llu) — wake recovery armed\n",
                       (unsigned long long)seq);
             }
         } else if (message == kIOMessageSystemHasPoweredOn || message == kIOMessageSystemWillNotSleep) {
@@ -1153,7 +1173,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->latestVbusEpoch = 0u;
                 self->committedVbusEpoch = 0u;
                 self->vbusGuardEpoch++;
-                sheng_battmgr_init(&self->bm);
+                sheng_battmgr_channel_reset(&self->bm);
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
                 self->bm.sdp_limit_ua = self->sdpLimit;
@@ -1215,7 +1235,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->latestVbusEpoch = 0u;
                 self->committedVbusEpoch = 0u;
                 self->vbusGuardEpoch++;
-                sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
+                sheng_battmgr_channel_reset(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
             }
@@ -1241,16 +1261,23 @@ class ShengBattery : public IOPMPowerSource {
                  * cannot re-arm pd_high_vbus_seen before a post-wake BmUsbVoltage sample arrives. */
                 self->vbusGuardEpoch++;
                 sheng_charge_hyst_reset_vbus_guard_epoch(&self->chargeHyst, self->vbusGuardEpoch);
+                const bool degradedWake = __atomic_exchange_n(&self->sleepDegradedRecoveryPending, 0u, __ATOMIC_ACQ_REL) != 0u;
+                if (degradedWake) {
+                    /* Previous WillSleep timed out or settled degraded: mark hardware 0x70 unknown
+                     * so the post-wake refresh unconditionally verifies and reconciles ADSP state. */
+                    self->bm.smart_chg_hw_unknown = 1u;
+                    IOLog("sheng battery: wake degraded recovery armed (up=%u unconf=%u susp=%u)\n",
+                          self->wasUp ? 1u : 0u,
+                          (unsigned)self->bm.smart_chg_clear_unconfirmed,
+                          (unsigned)self->bm.charge_suspended_by_us);
+                }
                 if (self->wasUp) {
                     // Invalidate any stale sleep CHG_ONLY targets before refresh/pump so wake never
                     // retries an outdated sleep thermal/FCC goal; mark ctWakeForcePushPending so
                     // recomputed awake limits are always re-posted (and deduplicated by ADSP ACK).
                     sheng_battmgr_set_thermal_level(&self->bm, -1);
                     sheng_battmgr_set_fcc_ua(&self->bm, 0u);
-                    if (self->bm.smart_chg_clear_unconfirmed) {
-                        self->bm.smart_chg_clear_rounds = 0;
-                        self->bm.smart_chg_clear_backoff = 0;
-                    }
+                    sheng_battmgr_retry_clear(&self->bm);
                     self->ctWakeForcePushPending = true;
                     if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)
                         self->auth.due_ms = chargeNowMs();

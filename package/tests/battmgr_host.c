@@ -792,17 +792,64 @@ int main(void)
         CHECK(b.charge_limit_faulted == 1 && b.smart_chg_clear_unconfirmed == 1 &&
               b.charge_suspended_by_us == 1 && b.suspend_wanted == -1 &&
               b.smart_chg_clear_backoff == SHENG_BATTMGR_CLEAR_BACKOFF_CYCLES);
+        CHECK(sheng_battmgr_suspend_settled(&b) == BmSleepDegraded &&
+              sheng_battmgr_sleep_settled(&b, 0, 1) == BmSleepDegraded);
         CHECK(sheng_battmgr_next(&b, request) == 0);
+        /* P0-C1 regression: periodic syncChargeLimit() calling set_charge_limit(0) every cycle
+         * MUST be strictly idempotent and NOT reset backoff, rounds, or stage-2 escalation! */
+        sheng_battmgr_set_charge_limit(&b, 0);
+        CHECK(b.smart_chg_clear_backoff == SHENG_BATTMGR_CLEAR_BACKOFF_CYCLES &&
+              b.smart_chg_clear_rounds == 1 && b.smart_chg_clear_stage == 2 && b.suspend_wanted == -1);
         /* Two backoff cycles stay quiet (no GLINK spam); on the 3rd cycle bounded retry fires and recovers! */
-        sheng_battmgr_refresh(&b, 0); run_cycle(&b); CHECK(sheng_battmgr_next(&b, request) == 0 && b.smart_chg_clear_unconfirmed == 1);
-        sheng_battmgr_refresh(&b, 0); run_cycle(&b); CHECK(sheng_battmgr_next(&b, request) == 0 && b.smart_chg_clear_unconfirmed == 1);
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        sheng_battmgr_set_charge_limit(&b, 0);
+        CHECK(sheng_battmgr_next(&b, request) == 0 && b.smart_chg_clear_unconfirmed == 1 && b.smart_chg_clear_stage == 2);
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        sheng_battmgr_set_charge_limit(&b, 0);
+        CHECK(sheng_battmgr_next(&b, request) == 0 && b.smart_chg_clear_unconfirmed == 1 && b.smart_chg_clear_stage == 2);
         smart_chg_zero_clears = 1;
         sheng_battmgr_refresh(&b, 0); run_cycle(&b);
         CHECK(b.suspend_wanted == 0 && b.smart_chg_clear_stage == 2);
         CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 0u);
         answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
         CHECK(board[SHENG_BATTMGR_SMART_CHG] == 0 && b.smart_chg_clear_unconfirmed == 0 &&
-              b.charge_suspended_by_us == 0 && b.suspend_wanted == -1 && b.charge_limit_faulted == 1);
+              b.charge_suspended_by_us == 0 && b.suspend_wanted == -1 && b.charge_limit_faulted == 1 &&
+              sheng_battmgr_suspend_settled(&b) == BmSleepConfirmed);
+
+        /* 12b. P0-C1 uncapped stepped backoff + explicit wake retry_clear() preserving stage:
+         * Even after >4 failed clear rounds, recovery NEVER stops permanently (capped at 24 cycles)
+         * and explicit sheng_battmgr_retry_clear() triggers immediately without regressing stage. */
+        smart_chg_mode_disable_clears = 1; smart_chg_zero_clears = 1;
+        sheng_battmgr_set_charge_limit(&b, 80);
+        CHECK(sheng_battmgr_next(&b, request) == 24); answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        smart_chg_mode_disable_clears = 0; smart_chg_zero_clears = 0;
+        sheng_battmgr_set_charge_limit(&b, 0);
+        /* Exhaust 5 full failed rounds (verifying stepped backoff 3, 6, 12, 24, 24). */
+        const uint8_t expect_backoff[5] = { 3u, 6u, 12u, 24u, 24u };
+        for (unsigned round = 0; round < 5u; ++round) {
+            if (round > 0u) {
+                for (unsigned cyc = 0; cyc < expect_backoff[round - 1u]; ++cyc) {
+                    sheng_battmgr_set_charge_limit(&b, 0); /* routine idempotent poll */
+                    sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+                }
+            }
+            while (b.suspend_wanted == 0) {
+                CHECK(sheng_battmgr_next(&b, request) == 24);
+                answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+            }
+            CHECK(b.smart_chg_clear_unconfirmed == 1 && b.smart_chg_clear_rounds == (uint8_t)(round + 1u) &&
+                  b.smart_chg_clear_backoff == expect_backoff[round]);
+        }
+        /* After round 5, stage is 2 (odd round) and backoff is 24. Explicit wake retry_clear()
+         * fires immediately while preserving stage 2 (0x00) and recovers when ADSP answers! */
+        CHECK(b.smart_chg_clear_stage == 2u && b.smart_chg_clear_backoff == 24u);
+        smart_chg_zero_clears = 1;
+        sheng_battmgr_retry_clear(&b);
+        CHECK(b.suspend_wanted == 0 && b.smart_chg_clear_stage == 2u && b.smart_chg_clear_backoff == 0u);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 0u);
+        answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        CHECK(board[SHENG_BATTMGR_SMART_CHG] == 0 && b.smart_chg_clear_unconfirmed == 0 &&
+              b.charge_suspended_by_us == 0 && sheng_battmgr_suspend_settled(&b) == BmSleepConfirmed);
 
         /* 13. Hot sleep FCC derate MUST precede 0x70 bypass release; failed FCC keeps bypass fail-closed. */
         smart_chg_mode_disable_clears = 1; smart_chg_zero_clears = 1;
@@ -840,15 +887,17 @@ int main(void)
         run_cycle(&b);
         CHECK(b.smart_chg_clear_stage == 2 && b.suspend_wanted == 0);
         CHECK(!sheng_battmgr_suspend_settled(&b) && !sheng_battmgr_sleep_settled(&b, 1, 1));
-        /* Send stage-2 (0x00), ACK, then readback confirms 0 -> NOW suspend_settled == 1! */
+        /* Send stage-2 (0x00), ACK, then readback confirms 0 -> NOW suspend_settled == BmSleepConfirmed! */
         CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 0u);
-        CHECK(!sheng_battmgr_suspend_settled(&b));
+        CHECK(sheng_battmgr_suspend_settled(&b) == BmSleepPending);
         answer(request, reply); sheng_battmgr_receive(&b, reply, 24);
-        CHECK(!sheng_battmgr_suspend_settled(&b));
+        CHECK(sheng_battmgr_suspend_settled(&b) == BmSleepPending);
         run_cycle(&b);
-        CHECK(board[SHENG_BATTMGR_SMART_CHG] == 0 && sheng_battmgr_suspend_settled(&b));
+        CHECK(board[SHENG_BATTMGR_SMART_CHG] == 0 &&
+              sheng_battmgr_suspend_settled(&b) == BmSleepConfirmed &&
+              sheng_battmgr_sleep_settled(&b, 1, 1) == BmSleepConfirmed);
 
-        /* 13b. If lower FCC fails 3 tries, bypass release stays held fail-closed while sleep still settles. */
+        /* 13b. If lower FCC fails 3 tries, bypass release stays held fail-closed and reports BmSleepDegraded. */
         smart_chg_mode_disable_clears = 1;
         sheng_battmgr_set_charge_limit(&b, 60);
         CHECK(sheng_battmgr_next(&b, request) == 24); answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
@@ -862,24 +911,114 @@ int main(void)
                   le32(request + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT);
             sheng_battmgr_timeout(&b);
         }
-        /* FCC gave up after 3 timeouts -> 0x70 disable MUST NOT be emitted; sleep settles safely in bypass! */
+        /* FCC gave up after 3 timeouts -> 0x70 disable MUST NOT be emitted; sleep reports BmSleepDegraded! */
         CHECK(sheng_battmgr_next(&b, request) == 0);
         CHECK(board[SHENG_BATTMGR_SMART_CHG] == 2 && b.charge_suspended_by_us == 1);
-        CHECK(sheng_battmgr_suspend_settled(&b) && sheng_battmgr_sleep_settled(&b, 1, 1));
+        CHECK(sheng_battmgr_suspend_settled(&b) == BmSleepDegraded &&
+              sheng_battmgr_sleep_settled(&b, 1, 1) == BmSleepDegraded);
 
-        /* 14. Pre-clamp SoC bounds validation: negative/overflow gauges & out-of-range capacity fail soc_policy_valid. */
+        /* 13c. P0-C3 regression: late ACK from a prior timed-out higher FCC (6 A) MUST NOT confirm
+         * a newer lower FCC (2 A) or release 0x70 bypass until BmChargeCurrent read-back confirms <= 2 A! */
+        sheng_battmgr_init(&b);
+        b.cycles_done = 1;
+        board[SHENG_BATTMGR_SMART_CHG] = 0;
+        battery[SHENG_BATTMGR_PROP_CHARGE_CURRENT] = 6000000;
+        sheng_battmgr_set_charge_limit(&b, 60);
+        CHECK(sheng_battmgr_next(&b, request) == 24); answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        CHECK(b.charge_suspended_by_us == 1 && board[SHENG_BATTMGR_SMART_CHG] == 2);
+        /* Step 1: an earlier 6 A FCC write times out -> arms fcc_timeout_dirty. */
+        sheng_battmgr_set_fcc_ua(&b, 6000000u);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT);
+        sheng_battmgr_timeout(&b);
+        CHECK(b.fcc_timeout_dirty == 1u);
+        /* Step 2: hot sleep queues 2 A FCC + thermal_level=0 + 0x70 release. */
+        sheng_battmgr_set_fcc_ua(&b, 2000000u);
+        sheng_battmgr_set_thermal_level(&b, 0);
+        sheng_battmgr_set_charge_limit(&b, 0);
+        CHECK(sheng_battmgr_next(&b, request) == 24 &&
+              le32(request + 8) == SHENG_BATTMGR_OP_BATTERY_SET &&
+              le32(request + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT &&
+              le32(request + 20) == 2000000u);
+        /* Step 3: late ACK from old 6 A arrives while hardware BmChargeCurrent is STILL 6 A! */
+        memset(reply, 0, sizeof(reply));
+        put32(reply, SHENG_BATTMGR_OWNER); put32(reply + 4, SHENG_BATTMGR_TYPE_REQUEST);
+        put32(reply + 8, SHENG_BATTMGR_OP_BATTERY_SET); put32(reply + 12, SHENG_BATTMGR_PROP_CHARGE_CURRENT);
+        put32(reply + 16, 0u); put32(reply + 20, 0u);
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        CHECK(b.fcc_acked == 0u && b.fcc_verify_pending == 1u);
+        CHECK(sheng_battmgr_suspend_settled(&b) == BmSleepPending &&
+              sheng_battmgr_sleep_settled(&b, 1, 1) == BmSleepPending);
+        /* Verify cycle reads BmChargeCurrent == 6 A (> 2 A) -> rejects stale ACK, keeps 0x70 held! */
+        run_cycle(&b);
+        CHECK(b.fcc_acked == 0u && b.fcc_timeout_dirty == 1u && b.fcc_tries == 1u &&
+              board[SHENG_BATTMGR_SMART_CHG] == 2);
+        /* Next request MUST retry 2 A FCC (NOT emit 0x70 disable). */
+        CHECK(sheng_battmgr_next(&b, request) == 24 &&
+              le32(request + 8) == SHENG_BATTMGR_OP_BATTERY_SET &&
+              le32(request + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT &&
+              le32(request + 20) == 2000000u);
+        /* Hardware now applies 2 A; ACK + verify read-back confirms 2 A -> releases 0x70 cleanly! */
+        battery[SHENG_BATTMGR_PROP_CHARGE_CURRENT] = 2000000;
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.fcc_verify_pending == 1u);
+        run_cycle(&b);
+        CHECK(b.fcc_acked == 2000000u && b.fcc_timeout_dirty == 0u);
+        CHECK(sheng_battmgr_next(&b, request) == 24 &&
+              le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
+              le32(request + 16) == SHENG_BATTMGR_SMART_CHG &&
+              le32(request + 20) == SHENG_SMART_CHG_NAV_DISABLE);
+        answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        CHECK(board[SHENG_BATTMGR_SMART_CHG] == 0 &&
+              sheng_battmgr_suspend_settled(&b) == BmSleepConfirmed);
+
+        /* 13d. P0-C2 regression: GLINK disconnect/reopen MUST NOT orphan active hardware 0x70! */
+        sheng_battmgr_init(&b);
+        b.cycles_done = 1;
+        board[SHENG_BATTMGR_SMART_CHG] = 0;
+        sheng_battmgr_set_charge_limit(&b, 80);
+        CHECK(sheng_battmgr_next(&b, request) == 24); answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        CHECK(b.charge_suspended_by_us == 1 && board[SHENG_BATTMGR_SMART_CHG] == 2);
+        /* GLINK drops & reopens while ADSP still retains board[0x70] == 2 and target is now 0. */
+        sheng_battmgr_channel_reset(&b);
+        CHECK(b.smart_chg_hw_unknown == 1u && b.smart_chg_clear_unconfirmed == 1u &&
+              sheng_battmgr_suspend_settled(&b) == BmSleepDegraded);
+        sheng_battmgr_set_charge_limit(&b, 0);
+        sheng_battmgr_refresh(&b, 1); run_cycle(&b);
+        /* First post-reconnect cycle reads BmSmartChg == 2 -> immediately queues two-stage clear! */
+        CHECK(b.smart_chg_hw_unknown == 0u && b.suspend_wanted == 0);
+        CHECK(sheng_battmgr_next(&b, request) == 24 &&
+              le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
+              le32(request + 16) == SHENG_BATTMGR_SMART_CHG &&
+              le32(request + 20) == SHENG_SMART_CHG_NAV_DISABLE);
+        answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        CHECK(board[SHENG_BATTMGR_SMART_CHG] == 0 && b.charge_suspended_by_us == 0 &&
+              b.smart_chg_clear_unconfirmed == 0 && sheng_battmgr_suspend_settled(&b) == BmSleepConfirmed);
+
+        /* 14. Pre-clamp SoC bounds & P1-C1 dual-FG policy requirement:
+         *     negative/overflow gauges, out-of-range capacity, AND missing dual-FG fields
+         *     must all yield soc_policy_valid == 0 (never let raw ~4%-offset BmCapacity drive Plan B). */
         sheng_battmgr_init(&b);
         board_answers = 1;
-        battery[0] = 1; battery[2] = 1; battery[4] = 5000;
-        board[0x8a] = -1; board[0x8b] = 5000; board[0xa6] = 2500; board[0xa7] = 5000;
+        battery[0] = 1; battery[2] = 1; battery[4] = 8200;
+        /* All 4 dual gauges valid -> soc_policy_valid == 1. */
+        board[0x8a] = 3900; board[0x8b] = 5000; board[0xa6] = 3900; board[0xa7] = 5000;
         sheng_battmgr_refresh(&b, 1); run_cycle(&b);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(s.charge_known && s.soc_policy_valid && s.percent == 78);
+        /* Negative gauge -> soc_policy_valid == 0. */
+        board[0x8a] = -1; board[0x8b] = 5000; board[0xa6] = 2500; board[0xa7] = 5000;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
         sheng_battmgr_snapshot(&b, &s);
         CHECK(!s.soc_policy_valid);  /* negative gauge must NEVER cast to uint32_t and clamp to 100%! */
         board[0x8a] = 9999999; board[0x8b] = 5000;
         sheng_battmgr_refresh(&b, 0); run_cycle(&b);
         sheng_battmgr_snapshot(&b, &s);
         CHECK(!s.soc_policy_valid);
+        /* P1-C1: board gauges missing (board_answers == 0) -> UI still displays BmCapacity (82%),
+         * but soc_policy_valid MUST be 0 so Plan B never triggers off raw BmCapacity! */
         board_answers = 0;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(s.charge_known && s.percent == 82 && !s.soc_policy_valid);
         battery[4] = -500;
         sheng_battmgr_refresh(&b, 0); run_cycle(&b);
         sheng_battmgr_snapshot(&b, &s);

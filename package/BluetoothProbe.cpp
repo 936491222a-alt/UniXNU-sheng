@@ -478,27 +478,34 @@ void sleepQuiesceOnWorker() {
         if (bt.powered) {
             if (!bt.gated) {
                 int ce = clockVote(nullptr, false);
-                if (ce == 0 && bt.gated && geniQuiescedState()) {
+                if (ce == 0 && bt.gated && bt.geni.state == QBT_GENI_STOPPED) {
                     bt.sleep_gated_by_us = true;
                 } else {
                     /* Fallback when IBS clockVote raced with active traffic or RX backpressure left
-                     * GENI in an intermediate CANCEL/ABORT/RESET state: only confirmed terminal
-                     * STOPPED/OFF states may cross platform sleep. */
+                     * GENI in an intermediate CANCEL/ABORT/RESET state: only a clean graceful
+                     * STOPPED transition preserves H4 stream framing across sleep. If stopEngine()
+                     * is required, park DMA/IRQs safely for sleep and mark quiescedOk=false so wake
+                     * invokes qbt_fail(-EIO) for full controller/H4 re-initialization rather than
+                     * resuming with dropped DMA RX bytes and a desynced H4 parser. */
                     int qe = 0;
+                    bool hardStopped = false;
                     if (bt.gated) {
                         if (!serialClock(true)) qe = -EIO;
                         else { disarmRxWake(); IODelay(10); bt.gated = false; }
                     }
-                    if (qe == 0 && !geniQuiescedState()) {
+                    if (qe == 0 && bt.geni.state != QBT_GENI_STOPPED) {
                         if (bt.geni.state == QBT_GENI_RUN || bt.geni.state == QBT_GENI_CANCEL ||
                             bt.geni.state == QBT_GENI_ABORT || bt.geni.state == QBT_GENI_RESET) {
                             qe = quiesce();
                         } else {
                             qe = -EIO;
                         }
-                        if (qe != 0 || !geniQuiescedState()) qe = stopEngine();
+                        if (qe != 0 || bt.geni.state != QBT_GENI_STOPPED) {
+                            qe = stopEngine();
+                            hardStopped = true;
+                        }
                     }
-                    if (qe != 0 || !geniQuiescedState()) quiescedOk = false;
+                    if (qe != 0 || !geniQuiescedState() || hardStopped) quiescedOk = false;
                     irqMask(nullptr, true);
                     if (bt.clocked) {
                         uwr(nullptr, 0x2ac, 0x80000001u);
@@ -509,7 +516,7 @@ void sleepQuiesceOnWorker() {
                 }
             } else {
                 bt.sleep_gated_by_us = false;
-                if (!geniQuiescedState()) quiescedOk = false;
+                if (bt.geni.state != QBT_GENI_STOPPED) quiescedOk = false;
             }
         }
         bt.sleep_quiesce_ok = quiescedOk;
@@ -538,17 +545,11 @@ void sleepResumeOnWorker() {
         if (re == 0) {
             if (bt.geni.state == QBT_GENI_STOPPED) {
                 re = qbt_geni_resume(&bt.geni);
-            } else if (bt.geni.state == QBT_GENI_OFF) {
-                /* stopEngine() retired GENI during fallback quiesce: re-prepare and restore live baud. */
-                const uint32_t savedBaud = bt.baud ? bt.baud : 3200000u;
-                re = prepareEngine();
-                if (re == 0) re = (savedBaud != bt.baud) ? setRate(nullptr, savedBaud) : qbt_geni_start(&bt.geni);
             } else {
-                /* Unexpected intermediate or faulted GENI state: force hard stop + re-prepare + restore baud. */
-                const uint32_t savedBaud = bt.baud ? bt.baud : 3200000u;
-                re = stopEngine();
-                if (re == 0) re = prepareEngine();
-                if (re == 0) re = (savedBaud != bt.baud) ? setRate(nullptr, savedBaud) : qbt_geni_start(&bt.geni);
+                /* Any non-STOPPED state (OFF or unexpected intermediate/faulted state) cannot
+                 * guarantee intact H4 byte framing: park DMA and fail into clean re-init. */
+                if (bt.clocked && bt.geni.state != QBT_GENI_OFF) (void)stopEngine();
+                re = -EIO;
             }
         }
         if (re == 0 && bt.geni.state != QBT_GENI_RUN) re = -EIO;

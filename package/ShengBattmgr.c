@@ -68,6 +68,7 @@ static uint32_t smart_chg_payload(const ShengBattmgr *b, int8_t action)
     return b->smart_chg_mode == 2 ? SHENG_SMART_CHG_GLOBAL_DISABLE : SHENG_SMART_CHG_NAV_DISABLE;
 }
 
+static void check_fcc_verify(ShengBattmgr *b);
 static void check_charge_limit(ShengBattmgr *b);
 
 void sheng_battmgr_init(ShengBattmgr *b)
@@ -80,6 +81,25 @@ void sheng_battmgr_init(ShengBattmgr *b)
     b->keyboard_wanted = b->keyboard_acked = b->keyboard_in_flight = -1;
     b->suspend_wanted = b->suspend_acked = b->suspend_in_flight = -1;
     b->thermal_wanted = b->thermal_acked = b->thermal_in_flight = -1;
+}
+
+void sheng_battmgr_channel_reset(ShengBattmgr *b)
+{
+    if (!b) return;
+    const uint32_t saved_sdp = b->sdp_limit_ua;
+    const uint8_t saved_mode = b->smart_chg_mode;
+    const int had_active_or_unconfirmed =
+        b->charge_suspended_by_us || b->smart_chg_applied_pct || b->smart_chg_clear_unconfirmed ||
+        b->suspend_in_flight >= 0 || b->suspend_wanted >= 0 || b->suspend_verify_pending > 0 ||
+        b->smart_chg_hw_unknown;
+    sheng_battmgr_init(b);
+    b->sdp_limit_ua = saved_sdp;
+    b->smart_chg_hw_unknown = 1u;
+    if (had_active_or_unconfirmed) {
+        b->smart_chg_mode = saved_mode;
+        b->charge_suspended_by_us = 1u;
+        b->smart_chg_clear_unconfirmed = 1u;
+    }
 }
 
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached)
@@ -95,20 +115,9 @@ void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct)
 {
     if (limit_pct != 0u && (limit_pct < SHENG_BATTMGR_CHARGE_LIMIT_MIN || limit_pct > SHENG_BATTMGR_CHARGE_LIMIT_MAX))
         limit_pct = 0u;
-    if (b->charge_limit_pct == (uint8_t)limit_pct) {
-        /* Explicit disable while a previous clear failed to confirm: restart bounded recovery immediately. */
-        if (limit_pct == 0u && b->smart_chg_clear_unconfirmed) {
-            b->smart_chg_clear_rounds = 0;
-            b->smart_chg_clear_backoff = 0;
-            if (b->suspend_in_flight < 0 && b->suspend_wanted < 0 && b->suspend_verify_pending == 0) {
-                b->suspend_wanted = 0;
-                b->suspend_acked = -1;
-                b->suspend_tries = 0;
-                b->smart_chg_clear_stage = 1;
-            }
-        }
-        return;
-    }
+    /* Strictly idempotent when the requested limit is unchanged: periodic syncChargeLimit() calls
+     * must never reset clear backoff, rounds, or stage-2 escalation. */
+    if (b->charge_limit_pct == (uint8_t)limit_pct) return;
     const uint8_t was_faulted = b->charge_limit_faulted;
     b->charge_limit_pct = (uint8_t)limit_pct;
     b->charge_limit_faulted = 0;
@@ -147,6 +156,20 @@ void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct)
     }
 }
 
+void sheng_battmgr_retry_clear(ShengBattmgr *b)
+{
+    if (!b || b->charge_limit_pct != 0u) return;
+    if (!b->smart_chg_clear_unconfirmed && !b->smart_chg_hw_unknown) return;
+    b->smart_chg_clear_backoff = 0;
+    if (b->smart_chg_clear_unconfirmed &&
+        b->suspend_in_flight < 0 && b->suspend_wanted < 0 && b->suspend_verify_pending == 0) {
+        b->suspend_wanted = 0;
+        b->suspend_acked = -1;
+        b->suspend_tries = 0;
+        if (b->smart_chg_clear_stage == 0u) b->smart_chg_clear_stage = 1u;
+    }
+}
+
 uint32_t sheng_battmgr_thermal_level_max(const ShengBattmgr *b)
 {
     if (!b) return SHENG_BATTMGR_THERMAL_MAX_DEFAULT;
@@ -179,6 +202,7 @@ void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua)
     if (fcc_ua == 0u) {
         b->fcc_wanted = 0u;
         b->fcc_tries = 0;
+        b->fcc_verify_pending = 0;
         return;
     }
     if (fcc_ua < SHENG_BATTMGR_FCC_MIN_UA) fcc_ua = SHENG_BATTMGR_FCC_MIN_UA;
@@ -186,6 +210,7 @@ void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua)
     if (b->fcc_wanted == fcc_ua) return;
     b->fcc_wanted = fcc_ua;
     b->fcc_tries = 0;
+    b->fcc_verify_pending = 0;
 }
 
 int sheng_battmgr_busy(const ShengBattmgr *b)
@@ -197,36 +222,46 @@ int sheng_battmgr_busy(const ShengBattmgr *b)
 
 int sheng_battmgr_suspend_settled(const ShengBattmgr *b)
 {
-    if (!b) return 1;
-    if (b->suspend_in_flight >= 0 || b->suspend_verify_pending > 0u) return 0;
-    if (b->suspend_wanted < 0) return 1;
+    if (!b) return BmSleepConfirmed;
+    if (b->suspend_in_flight >= 0 || b->suspend_verify_pending > 0u) return BmSleepPending;
+    const int fcc_verifying = b->fcc_verify_pending > 0u;
     const int fcc_gave_up = b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked &&
-        b->fcc_in_flight == 0u && b->fcc_tries >= 3u;
+        b->fcc_in_flight == 0u && !fcc_verifying && b->fcc_tries >= 3u;
     const int fcc_derate_pending = b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked &&
         ((b->fcc_acked != 0u && b->fcc_wanted < b->fcc_acked) ||
          (b->fcc_acked == 0u && b->fcc_wanted < SHENG_BATTMGR_FCC_DEFAULT_UA));
-    if (b->suspend_wanted == 0 && fcc_derate_pending && fcc_gave_up) return 1;
-    return b->suspend_tries >= SHENG_BATTMGR_SUSPEND_MAX_TRIES;
+    if (b->suspend_wanted == 0 && fcc_derate_pending) {
+        return fcc_gave_up ? BmSleepDegraded : BmSleepPending;
+    }
+    if (b->suspend_wanted >= 0) {
+        return b->suspend_tries >= SHENG_BATTMGR_SUSPEND_MAX_TRIES ? BmSleepDegraded : BmSleepPending;
+    }
+    if (b->smart_chg_clear_unconfirmed) return BmSleepDegraded;
+    return BmSleepConfirmed;
 }
 
 int sheng_battmgr_sleep_settled(const ShengBattmgr *b, int charge_thermal_enabled, int external_connected)
 {
-    if (!b) return 1;
-    const int suspend_done = sheng_battmgr_suspend_settled(b);
-    if (!charge_thermal_enabled || !external_connected) return suspend_done;
-    const int fcc_gave_up = b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked &&
-        b->fcc_in_flight == 0u && b->fcc_tries >= 3u;
-    const int fcc_done = b->fcc_in_flight == 0u &&
-        (b->fcc_wanted == 0u || b->fcc_wanted == b->fcc_acked || fcc_gave_up);
+    if (!b) return BmSleepConfirmed;
+    const int suspend_state = sheng_battmgr_suspend_settled(b);
+    if (suspend_state == BmSleepPending) return BmSleepPending;
+    if (!charge_thermal_enabled || !external_connected) return suspend_state;
+    if (b->fcc_in_flight != 0u || b->fcc_verify_pending > 0u) return BmSleepPending;
+    const int fcc_gave_up = b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked && b->fcc_tries >= 3u;
+    const int fcc_confirmed = b->fcc_wanted == 0u || b->fcc_wanted == b->fcc_acked;
+    if (!fcc_confirmed && !fcc_gave_up) return BmSleepPending;
+    if (b->thermal_in_flight >= 0) return BmSleepPending;
     const int thermal_held_for_fcc = b->thermal_wanted >= 0 && b->thermal_wanted != b->thermal_acked &&
         ((b->thermal_acked >= 0 && b->thermal_wanted < b->thermal_acked) ||
          (b->thermal_acked < 0 && b->thermal_wanted == 0)) &&
         b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked &&
         (b->fcc_acked == 0u || b->fcc_wanted < b->fcc_acked) && fcc_gave_up;
-    const int thermal_done = b->thermal_in_flight < 0 &&
-        (b->thermal_wanted < 0 || b->thermal_wanted == b->thermal_acked ||
-         b->thermal_tries >= 3u || thermal_held_for_fcc);
-    return fcc_done && thermal_done && suspend_done;
+    const int thermal_gave_up = b->thermal_wanted >= 0 && b->thermal_wanted != b->thermal_acked &&
+        (b->thermal_tries >= 3u || thermal_held_for_fcc);
+    const int thermal_confirmed = b->thermal_wanted < 0 || b->thermal_wanted == b->thermal_acked;
+    if (!thermal_confirmed && !thermal_gave_up) return BmSleepPending;
+    if (suspend_state == BmSleepDegraded || fcc_gave_up || thermal_gave_up) return BmSleepDegraded;
+    return BmSleepConfirmed;
 }
 
 uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES])
@@ -256,7 +291,7 @@ void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
     if (b->cursor != NO_CYCLE) {b->refresh_wanted = 1 + (slow != 0); return;}
     b->keyboard_tries = 0;  /* periodic cycles retry an unacknowledged state, at most three sends per cycle */
     b->thermal_tries = 0;
-    b->fcc_tries = 0;
+    if (!b->fcc_verify_pending) b->fcc_tries = 0;
     b->slow_due = slow || !(b->valid & (UINT64_C(1) << BmFull));
     b->cursor = 0;
     b->in_flight = 0;
@@ -277,7 +312,8 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
     const int thermal_due = b->thermal_wanted >= 0 && b->thermal_wanted != b->thermal_acked && b->thermal_tries < 3;
-    const int fcc_due = b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked && b->fcc_tries < 3;
+    const int fcc_due = b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked &&
+        b->fcc_tries < 3 && b->fcc_verify_pending == 0u;
     const int fcc_lower_pending = b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked &&
         (b->fcc_acked == 0u || b->fcc_wanted < b->fcc_acked);
     const int fcc_derate_pending = fcc_lower_pending &&
@@ -378,8 +414,9 @@ static void smart_chg_fallback_clear(ShengBattmgr *b)
 }
 
 /* Clear attempt exhausted its tries without confirming hardware BmSmartChg == 0.
- * Retain unconfirmed hardware state and retry on a bounded cycle backoff until hardware confirms 0,
- * so a transient ADSP/GLINK failure can never silently lock the tablet out of charging. */
+ * Retain unconfirmed hardware state and retry indefinitely on a capped stepped cycle backoff
+ * (3, 6, 12, 24, 24...) alternating stage 2 (0x00) and stage 1 (mode disable) until hardware
+ * read-back confirms 0, so a transient ADSP/GLINK outage can never permanently lock out charging. */
 static void smart_chg_give_up_clear(ShengBattmgr *b)
 {
     b->charge_limit_faulted = 1;
@@ -388,14 +425,80 @@ static void smart_chg_give_up_clear(ShengBattmgr *b)
     b->suspend_acked = -1;
     b->suspend_tries = 0;
     b->smart_chg_clear_unconfirmed = 1;
-    b->smart_chg_clear_backoff = SHENG_BATTMGR_CLEAR_BACKOFF_CYCLES;
     if (b->smart_chg_clear_rounds < 255u) b->smart_chg_clear_rounds++;
+    uint32_t backoff = SHENG_BATTMGR_CLEAR_BACKOFF_CYCLES;
+    const uint8_t shift = b->smart_chg_clear_rounds > 1u
+        ? (b->smart_chg_clear_rounds - 1u > 3u ? 3u : (uint8_t)(b->smart_chg_clear_rounds - 1u))
+        : 0u;
+    backoff <<= shift;
+    if (backoff > SHENG_BATTMGR_CLEAR_BACKOFF_MAX_CYCLES)
+        backoff = SHENG_BATTMGR_CLEAR_BACKOFF_MAX_CYCLES;
+    b->smart_chg_clear_backoff = (uint8_t)backoff;
     b->smart_chg_clear_stage = (b->smart_chg_clear_rounds & 1u) ? 2u : 1u;
 }
 
-/* After a cycle: verify any pending XM_PROP_SMART_CHG (0x70) read-back, then maintain hardware-bypass limit policy. */
+/* After a cycle: if a prior FCC request timed out, require BmChargeCurrent read-back <= fcc_wanted
+ * before confirming fcc_acked and releasing thermal bypass (prevents a late ACK from an older
+ * higher FCC write from falsely clearing fcc_derate_pending). */
+static void check_fcc_verify(ShengBattmgr *b)
+{
+    if (b->fcc_verify_pending == 0u) return;
+    if (b->fcc_verify_pending > 1u) {
+        b->fcc_verify_pending = 1u;
+        return;
+    }
+    b->fcc_verify_pending = 0u;
+    if (b->fcc_wanted == 0u) {
+        b->fcc_timeout_dirty = 0u;
+        return;
+    }
+    const int read_ok = ((b->valid >> BmChargeCurrent) & 1u) != 0;
+    const int32_t rb_raw = read_ok ? b->value[BmChargeCurrent] : 0;
+    if (read_ok && rb_raw > 0 && (uint32_t)rb_raw <= b->fcc_wanted) {
+        b->fcc_acked = b->fcc_wanted;
+        b->fcc_timeout_dirty = 0u;
+    } else {
+        b->fcc_acked = 0u;
+        b->errors++;
+    }
+}
+
+/* After a cycle: verify any pending XM_PROP_SMART_CHG (0x70) read-back, reconcile unknown hardware
+ * state after GLINK reconnect/degraded sleep, then maintain hardware-bypass limit policy. */
 static void check_charge_limit(ShengBattmgr *b)
 {
+    if (b->smart_chg_hw_unknown && ((b->valid >> BmSmartChg) & 1u) != 0) {
+        const uint32_t rb = (uint32_t)b->value[BmSmartChg];
+        b->smart_chg_hw_unknown = 0;
+        if (rb == 0u) {
+            if (b->smart_chg_clear_unconfirmed && b->suspend_in_flight < 0 && b->suspend_verify_pending == 0) {
+                b->smart_chg_clear_unconfirmed = 0;
+                b->smart_chg_clear_backoff = 0;
+                b->smart_chg_clear_rounds = 0;
+                b->charge_suspended_by_us = 0;
+                b->smart_chg_applied_pct = 0;
+                b->smart_chg_mode = 0;
+                b->smart_chg_clear_stage = 0;
+                b->suspend_tries = 0;
+                if (b->suspend_wanted == 0) b->suspend_wanted = -1;
+            }
+        } else if (b->charge_limit_pct == 0u || b->charge_limit_faulted) {
+            /* Hardware 0x70 persisted across GLINK disconnect/degraded sleep while target is 0:
+             * adopt active bypass ownership and immediately schedule two-stage clear. */
+            b->charge_suspended_by_us = 1;
+            b->smart_chg_clear_unconfirmed = 1;
+            b->smart_chg_clear_backoff = 0;
+            if (b->suspend_in_flight < 0 && b->suspend_verify_pending == 0) {
+                b->suspend_wanted = 0;
+                b->suspend_acked = -1;
+                b->suspend_tries = 0;
+                if (b->smart_chg_clear_stage == 0u) b->smart_chg_clear_stage = 1u;
+            }
+        } else {
+            b->charge_suspended_by_us = 1;
+        }
+    }
+
     if (b->suspend_verify_pending > 1) {
         b->suspend_verify_pending = 1;
         return;
@@ -479,14 +582,12 @@ static void check_charge_limit(ShengBattmgr *b)
             return;
         }
         if (b->suspend_in_flight < 0 && b->suspend_wanted < 0 && b->suspend_verify_pending == 0) {
-            if (b->smart_chg_clear_rounds < SHENG_BATTMGR_CLEAR_MAX_ROUNDS) {
-                if (b->smart_chg_clear_backoff > 0u) b->smart_chg_clear_backoff--;
-                if (b->smart_chg_clear_backoff == 0u) {
-                    b->suspend_wanted = 0;
-                    b->suspend_acked = -1;
-                    b->suspend_tries = 0;
-                    if (b->smart_chg_clear_stage == 0u) b->smart_chg_clear_stage = 1u;
-                }
+            if (b->smart_chg_clear_backoff > 0u) b->smart_chg_clear_backoff--;
+            if (b->smart_chg_clear_backoff == 0u) {
+                b->suspend_wanted = 0;
+                b->suspend_acked = -1;
+                b->suspend_tries = 0;
+                if (b->smart_chg_clear_stage == 0u) b->smart_chg_clear_stage = 1u;
             }
         }
         return;
@@ -537,6 +638,7 @@ static int finish(ShengBattmgr *b)
     b->cursor = NO_CYCLE;
     b->cycles_done++;
     check_limit(b);
+    check_fcc_verify(b);
     check_charge_limit(b);
     if (b->refresh_wanted) {
         const int slow = b->refresh_wanted == 2;
@@ -568,7 +670,7 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
         return;
     }
     if (b->thermal_in_flight >= 0) {b->thermal_in_flight = -1; b->thermal_result = -60; b->timeouts++; return;}
-    if (b->fcc_in_flight != 0u) {b->fcc_in_flight = 0u; b->fcc_result = -60; b->timeouts++; return;}
+    if (b->fcc_in_flight != 0u) {b->fcc_in_flight = 0u; b->fcc_result = -60; b->fcc_timeout_dirty = 1u; b->timeouts++; return;}
     if (b->limit_in_flight) {b->limit_in_flight = 0; b->limit_result = -60; b->timeouts++; return;}
     if (b->cursor == NO_CYCLE || !b->in_flight) return;
     b->timeouts++;
@@ -664,14 +766,27 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
         }
         if (prop == SHENG_BATTMGR_PROP_CHARGE_CURRENT) {
             if (b->fcc_in_flight == 0u) {b->ignored++; return BmIgnored;}
+            const uint32_t sent_fcc = b->fcc_in_flight;
             b->fcc_result = (int32_t)le32(data + 20);
+            b->fcc_in_flight = 0u;
             if (!b->fcc_result) {
-                b->fcc_acked = b->fcc_in_flight;
                 b->fcc_sets++;
+                if (b->fcc_timeout_dirty) {
+                    /* A prior FCC write timed out; its late ACK can match this request even if
+                     * hardware still runs an older higher FCC. Verify BmChargeCurrent read-back
+                     * before confirming fcc_acked or releasing 0x70 bypass. */
+                    if (b->fcc_wanted == sent_fcc) {
+                        const int passed_field = b->cursor != NO_CYCLE && b->cursor > BmChargeCurrent;
+                        b->fcc_verify_pending = passed_field ? 2u : 1u;
+                        if (b->cursor == NO_CYCLE || passed_field)
+                            sheng_battmgr_refresh(b, 0);
+                    }
+                } else {
+                    b->fcc_acked = sent_fcc;
+                }
             } else {
                 b->errors++;
             }
-            b->fcc_in_flight = 0u;
             return BmAnswer;
         }
         b->ignored++;
@@ -735,8 +850,6 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
         g1r >= 0 && g2r >= 0 &&
         (int64_t)g1r <= (int64_t)g1f + (int64_t)g1f / 10 + 10 &&
         (int64_t)g2r <= (int64_t)g2f + (int64_t)g2f / 10 + 10;
-    const int gauges_corrupt = gauges_present && !gauges_valid &&
-        (g1r != 0 || g1f != 0 || g2r != 0 || g2f != 0);
     const int cap_present = HAS(BmCapacity);
     const int32_t cap_raw = cap_present ? V(BmCapacity) : 0;
     const int cap_valid = cap_present && cap_raw >= 0 && cap_raw <= 10500;
@@ -750,7 +863,9 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
     } else if (cap_valid) {
         percent = (cap_raw + 50) / 100;
         s->charge_known = 1;
-        s->soc_policy_valid = !gauges_corrupt;
+        /* Raw BmCapacity carries a ~4% offset relative to dual fuel-gauge SoC on sheng;
+         * use it for UI display only and require all 4 valid fuel-gauge fields for Plan B policy. */
+        s->soc_policy_valid = 0;
     } else {
         s->charge_known = 0;
         s->soc_policy_valid = 0;
