@@ -583,6 +583,65 @@ static void test_wake_missing_battery_temp_no_false_release(void) {
     sheng_ct_step(&st, &in, &out);
     CHECK(out.write_due == 1u && out.virtual_mc == SHENG_CT_TEMP_NONE);
     CHECK(sheng_ct_should_push(in.external, &out, 0, &wake_force_push_pending) == 1);
+
+    /* P0-R5-C1 regression: after GLINK channel_reset() preserves fcc_derate_guard=1 while
+     * sheng_ct_init() resets chargeThermal to default (22 A / level 0), a cool valid temperature
+     * produces write_due==0, yet arming wake_force_push_pending forces pushing 22 A FCC so
+     * read-back verification clears fcc_derate_guard and unblocks 0x70 release! */
+    ShengBattmgr bm;
+    uint8_t req[SHENG_BATTMGR_REQUEST_BYTES], resp[24];
+    sheng_battmgr_init(&bm);
+    bm.cycles_done = 1;
+    sheng_battmgr_set_charge_limit(&bm, 60u);
+    CHECK(sheng_battmgr_next(&bm, req) == 24u);
+    put32_u(resp, SHENG_BATTMGR_OWNER); put32_u(resp + 4, SHENG_BATTMGR_TYPE_REQUEST);
+    put32_u(resp + 8, SHENG_BATTMGR_OP_BOARD_SET); put32_u(resp + 12, SHENG_BATTMGR_SMART_CHG);
+    put32_u(resp + 16, le32_u(req + 20)); put32_u(resp + 20, 0u);
+    CHECK(sheng_battmgr_receive(&bm, resp, sizeof resp) == BmAnswer);
+    bm.charge_suspended_by_us = 1u;
+    sheng_battmgr_set_fcc_ua(&bm, 1800000u); /* unconfirmed derate */
+    sheng_ct_init(&st);
+    sheng_battmgr_channel_reset(&bm);
+    CHECK(bm.fcc_derate_guard == 1u && bm.fcc_timeout_dirty == 1u && bm.fcc_wanted == 0u);
+    uint8_t reconnect_force_push = bm.fcc_derate_guard ? 1u : 0u;
+    memset(&in, 0, sizeof in);
+    in.external = 1u; in.dt_ms = 2000u; in.max_level = 15u; in.battery_mc = 30000; /* cool 30 C -> default 22 A */
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.virtual_mc != SHENG_CT_TEMP_NONE && out.write_due == 0u &&
+          out.thermal_level == 0u && out.fcc_ua == SHENG_CT_FCC_DEFAULT_UA);
+    CHECK(sheng_ct_should_push(1u, &out, 0, &reconnect_force_push) == 1 && reconnect_force_push == 0u);
+    sheng_battmgr_set_thermal_level(&bm, (int)out.thermal_level);
+    sheng_battmgr_set_fcc_ua(&bm, out.fcc_ua);
+    bm.suspend_wanted = 0; /* persisted 0x70 awaiting clear */
+    /* Thermal level=0 held until FCC confirmed; FCC 22 A goes out first! */
+    CHECK(sheng_battmgr_next(&bm, req) == 24u &&
+          le32_u(req + 8) == SHENG_BATTMGR_OP_BATTERY_SET &&
+          le32_u(req + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT &&
+          le32_u(req + 20) == SHENG_CT_FCC_DEFAULT_UA);
+    put32_u(resp, SHENG_BATTMGR_OWNER); put32_u(resp + 4, SHENG_BATTMGR_TYPE_REQUEST);
+    put32_u(resp + 8, SHENG_BATTMGR_OP_BATTERY_SET); put32_u(resp + 12, SHENG_BATTMGR_PROP_CHARGE_CURRENT);
+    put32_u(resp + 16, SHENG_CT_FCC_DEFAULT_UA); put32_u(resp + 20, 0u);
+    CHECK(sheng_battmgr_receive(&bm, resp, sizeof resp) == BmAnswer && bm.fcc_verify_pending == 1u);
+    for (;;) {
+        const uint32_t n = sheng_battmgr_next(&bm, req);
+        CHECK(n == 24u);
+        const uint32_t op = le32_u(req + 8), prop = le32_u(req + 16);
+        put32_u(resp, SHENG_BATTMGR_OWNER); put32_u(resp + 4, SHENG_BATTMGR_TYPE_REQUEST);
+        put32_u(resp + 8, op); put32_u(resp + 12, prop);
+        put32_u(resp + 16, (op == SHENG_BATTMGR_OP_BATTERY_GET && prop == SHENG_BATTMGR_PROP_CHARGE_CURRENT)
+                               ? SHENG_CT_FCC_DEFAULT_UA
+                               : (op == SHENG_BATTMGR_OP_BOARD_GET && prop == SHENG_BATTMGR_SMART_CHG) ? 2u : 0u);
+        put32_u(resp + 20, 0u);
+        const int r = sheng_battmgr_receive(&bm, resp, sizeof resp);
+        if (r == BmCycleDone) break;
+        CHECK(r == BmAnswer);
+    }
+    CHECK(bm.fcc_acked == SHENG_CT_FCC_DEFAULT_UA && bm.fcc_derate_guard == 0u && bm.fcc_timeout_dirty == 0u);
+    /* Guard cleared -> 0x70 disable now emits cleanly! */
+    CHECK(sheng_battmgr_next(&bm, req) == 24u &&
+          le32_u(req + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
+          le32_u(req + 16) == SHENG_BATTMGR_SMART_CHG &&
+          le32_u(req + 20) == SHENG_SMART_CHG_NAV_DISABLE);
 }
 
 int main(void) {
