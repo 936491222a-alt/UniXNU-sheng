@@ -1098,14 +1098,24 @@ static int unixnu_charge_hyst_status SYSCTL_HANDLER_ARGS {
   const uint32_t legacyReqs = &sheng_charge_hyst_legacy_reqs
                               ? __atomic_load_n(&sheng_charge_hyst_legacy_reqs, __ATOMIC_RELAXED) : 0u;
   static const char kStates[6][12] BDE_DC = {"off", "charging", "bypass", "full-once", "cooldown", "failsafe"};
+  static const char kInit[] BDE_DC = "init";
   static const char kUnknown[] BDE_DC = "unknown";
   static const char kPlanB[] BDE_DC = "B";
   static const char kPlanOff[] BDE_DC = "off";
   static const char kOwnerKernel[] BDE_DC = "kernel";
   static const char kOwnerLegacy[] BDE_DC = "legacy";
-  const int32_t active = h[0];
+  const uint32_t cfgTarget = sheng_power_read_charge_hyst_target();
+  const uint32_t cfgBand = sheng_power_read_charge_hyst_band();
+  const bool earlyInit = (h[0] == 0 && h[2] == 0 && cfgTarget != 0u);
+  const int32_t active = earlyInit ? 1 : h[0];
   const int32_t stIdx = h[1];
-  const char *stName = (stIdx >= 0 && stIdx < 6) ? kStates[stIdx] : kUnknown;
+  const char *stName = earlyInit ? kInit : ((stIdx >= 0 && stIdx < 6) ? kStates[stIdx] : kUnknown);
+  const int32_t target = earlyInit ? (int32_t)cfgTarget : h[2];
+  const int32_t band = earlyInit ? (int32_t)cfgBand : h[14];
+  const int32_t exitPct = earlyInit
+      ? (int32_t)((cfgTarget > cfgBand + SHENG_CHARGE_LIMIT_MIN) ? (cfgTarget - cfgBand) : SHENG_CHARGE_LIMIT_MIN)
+      : h[3];
+  const int32_t pct = earlyInit ? -1 : h[6];
   char text[256];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
@@ -1113,7 +1123,7 @@ static int unixnu_charge_hyst_status SYSCTL_HANDLER_ARGS {
       "plan=%s active=%d owner=%s state=%s target=%d exit=%d band=%d cmd=%d full_once=%d pct=%d trips=%d fs=%d cooldown_s=%d legacy_req=%u\n";
   const int n = snprintf(text, sizeof text, f_hs,
                          active ? kPlanB : kPlanOff, active, active ? kOwnerKernel : kOwnerLegacy, stName,
-                         h[2], h[3], h[14], h[4], h[5], h[6], h[10], h[11], h[7], legacyReqs);
+                         target, exitPct, band, h[4], h[5], pct, h[10], h[11], h[7], legacyReqs);
 #pragma clang diagnostic pop
   if (n <= 0) return ENOTSUP;
   const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
