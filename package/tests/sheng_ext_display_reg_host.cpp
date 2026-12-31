@@ -1,0 +1,770 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host tests for deferred ShengExternalDisplay registration and /arm-io/dispext0 gIODTPlane publication.
+// Verifies Ref_FB == Act_FB across unplugged boot, DP hotplug cycles, already-plugged boot (with
+// deterministic concurrent hotplug barrier), dp-always-reg=1 rollback on alloc/start failure,
+// publish_dt failure + retry recovery, lock allocation failure, and stop() lifecycle teardown.
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+static std::atomic<int> gChecks{0};
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        std::exit(1); \
+    } \
+    gChecks.fetch_add(1, std::memory_order_relaxed); \
+} while (0)
+
+namespace mock_iokit {
+
+using IOOptionBits = uint32_t;
+using SInt32 = int32_t;
+
+struct IORegistryPlane {};
+static IORegistryPlane gDTPlaneObj;
+static const IORegistryPlane *const gIODTPlane = &gDTPlaneObj;
+
+struct IOLock {
+    std::mutex mu;
+};
+static std::mutex gLockTrackMu;
+static std::vector<IOLock *> gAllLocks;
+static std::atomic<bool> gFailLockAlloc{false};
+static IOLock *IOLockAlloc() {
+    if (gFailLockAlloc.load(std::memory_order_acquire)) return nullptr;
+    auto *l = new IOLock;
+    std::lock_guard<std::mutex> g(gLockTrackMu);
+    gAllLocks.push_back(l);
+    return l;
+}
+static void IOLockFree(IOLock *l) {
+    if (!l) return;
+    {
+        std::lock_guard<std::mutex> g(gLockTrackMu);
+        auto it = std::find(gAllLocks.begin(), gAllLocks.end(), l);
+        if (it != gAllLocks.end()) gAllLocks.erase(it);
+    }
+    delete l;
+}
+static void IOLockLock(IOLock *l) { l->mu.lock(); }
+static void IOLockUnlock(IOLock *l) { l->mu.unlock(); }
+
+static std::mutex gBootArgMu;
+static std::map<std::string, uint32_t> gBootArgs;
+static bool PE_parse_boot_argn(const char *name, void *val, size_t size) {
+    std::lock_guard<std::mutex> g(gBootArgMu);
+    auto it = gBootArgs.find(name ? name : "");
+    if (it == gBootArgs.end() || !val || !size) return false;
+    std::memset(val, 0, size);
+    std::memcpy(val, &it->second, std::min(size, sizeof(uint32_t)));
+    return true;
+}
+
+static std::atomic<unsigned> gLiveObjects{0};
+
+class OSObject {
+    std::atomic<int> refs_{1};
+public:
+    virtual ~OSObject() { --gLiveObjects; }
+    OSObject() { ++gLiveObjects; }
+    void retain() { refs_.fetch_add(1, std::memory_order_relaxed); }
+    virtual void free() { delete this; }
+    virtual OSObject *metaCast(const char *) { return nullptr; }
+    void release() {
+        if (refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            free();
+        }
+    }
+};
+
+#define OSSafeReleaseNULL(p) do { if ((p) != nullptr) { (p)->release(); (p) = nullptr; } } while (0)
+
+class OSData : public OSObject {
+public:
+    std::vector<uint8_t> bytes;
+    static OSData *withBytes(const void *data, size_t len) {
+        auto *d = new OSData;
+        const auto *p = static_cast<const uint8_t *>(data);
+        d->bytes.assign(p, p + len);
+        return d;
+    }
+};
+
+static OSObject gTrueObj;
+static OSObject *const kOSBooleanTrue = &gTrueObj;
+
+static std::mutex gDtMu;
+class IORegistryEntry;
+static IORegistryEntry *gArmIoDtNode = nullptr;
+static std::atomic<bool> gFailDtPublish{false};
+
+class IORegistryEntry : public OSObject {
+public:
+    std::string serviceName;
+    std::string dtName;
+    std::map<std::string, std::vector<uint8_t>> dataProps;
+    std::map<std::string, bool> boolProps;
+    std::vector<IORegistryEntry *> dtChildren;
+    unsigned dtAttachCalls = 0;
+    unsigned dtDetachCalls = 0;
+
+    void setName(const char *n, const IORegistryPlane *plane = nullptr) {
+        std::lock_guard<std::mutex> g(gDtMu);
+        if (plane == gIODTPlane) dtName = n ? n : "";
+        else serviceName = n ? n : "";
+    }
+
+    bool setProperty(const char *k, OSObject *obj) {
+        std::lock_guard<std::mutex> g(gDtMu);
+        if (obj == kOSBooleanTrue) {
+            boolProps[k] = true;
+            return true;
+        }
+        auto *d = dynamic_cast<OSData *>(obj);
+        if (!d) return false;
+        dataProps[k] = d->bytes;
+        return true;
+    }
+
+    bool attachToParent(IORegistryEntry *parent, const IORegistryPlane *plane) {
+        if (!parent || plane != gIODTPlane) return false;
+        if (gFailDtPublish.load(std::memory_order_acquire)) return false;
+        std::lock_guard<std::mutex> g(gDtMu);
+        if (std::find(parent->dtChildren.begin(), parent->dtChildren.end(), this) == parent->dtChildren.end()) {
+            parent->dtChildren.push_back(this);
+        }
+        ++dtAttachCalls;
+        return true;
+    }
+
+    void detachFromParent(IORegistryEntry *parent, const IORegistryPlane *plane) {
+        if (!parent || plane != gIODTPlane) return;
+        std::lock_guard<std::mutex> g(gDtMu);
+        auto it = std::find(parent->dtChildren.begin(), parent->dtChildren.end(), this);
+        if (it != parent->dtChildren.end()) {
+            parent->dtChildren.erase(it);
+        }
+        ++dtDetachCalls;
+    }
+
+    static IORegistryEntry *fromPath(const char *path, const IORegistryPlane *plane) {
+        std::lock_guard<std::mutex> g(gDtMu);
+        if (plane == gIODTPlane && path && std::strcmp(path, "/arm-io") == 0 && gArmIoDtNode) {
+            gArmIoDtNode->retain();
+            return gArmIoDtNode;
+        }
+        return nullptr;
+    }
+};
+
+static unsigned countRefFb() {
+    std::lock_guard<std::mutex> g(gDtMu);
+    if (!gArmIoDtNode) return 0;
+    unsigned count = 0;
+    for (IORegistryEntry *child : gArmIoDtNode->dtChildren) {
+        auto it = child->dataProps.find("device_type");
+        if (it == child->dataProps.end()) continue;
+        const char *s = reinterpret_cast<const char *>(it->second.data());
+        if (std::strcmp(s, "display-subsystem") == 0 || std::strcmp(s, "ext-display-subsystem") == 0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+static bool hasDispext0InDt() {
+    std::lock_guard<std::mutex> g(gDtMu);
+    if (!gArmIoDtNode) return false;
+    for (IORegistryEntry *child : gArmIoDtNode->dtChildren) {
+        if (child->dtName == "dispext0") return true;
+    }
+    return false;
+}
+
+static std::atomic<unsigned> gRegisteredFbServices{0};
+
+class IOService : public IORegistryEntry {
+public:
+    bool attached = false;
+    bool started = false;
+    std::atomic<unsigned> regCalls{0};
+    std::atomic<IOOptionBits> lastRegOptions{0};
+
+    virtual bool init() { return true; }
+    virtual IOService *probe(IOService *, SInt32 *) { return this; }
+    virtual bool attach(IOService *) { attached = true; return true; }
+    virtual void detach(IOService *) { attached = false; }
+    virtual bool start(IOService *) { started = true; return true; }
+    virtual void stop(IOService *) { started = false; }
+    virtual void registerService(IOOptionBits options = 0) {
+        CHECK(hasDispext0InDt());
+        regCalls.fetch_add(1, std::memory_order_acq_rel);
+        lastRegOptions.store(options, std::memory_order_release);
+        gRegisteredFbServices.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    static IOService *gResourceService;
+    static IOService *getResourceService() { return gResourceService; }
+};
+IOService *IOService::gResourceService = nullptr;
+
+static bool gFailSuperStart = false;
+static bool gFailPageListAlloc = false;
+static IOOptionBits gSuperRegOptions = 0x5au;
+static std::atomic<bool> gDpReadyAtBoot{false};
+static std::atomic<void *> gHotplugCbCtx{nullptr};
+static std::atomic<unsigned> gHotplugNotifies{0};
+
+class IOMobileFramebufferLegacy : public IOService {
+public:
+    bool start(IOService *provider) override {
+        if (gFailSuperStart) return false;
+        if (!IOService::start(provider)) return false;
+        this->registerService(gSuperRegOptions);
+        return true;
+    }
+    void stop(IOService *provider) override {
+        IOService::stop(provider);
+    }
+};
+
+// --- Production registration, DT lock, retry & lifecycle logic under test ---
+
+static IOService *activeExternalDisplay = nullptr;
+static IOService *activeExternalNub = nullptr;
+static bool activeExternalDtAttached = false;
+static IOLock *volatile activeExternalDtLock = nullptr;
+
+bool sheng_ext_display_is_registered(IOService *disp);
+bool sheng_ext_display_publish_dt(void);
+void sheng_ext_display_on_stop(IOService *disp);
+
+class ShengExternalDisplay : public IOMobileFramebufferLegacy {
+    static constexpr uint8_t kRegDeferred = 0u;
+    static constexpr uint8_t kRegPublishing = 1u;
+    static constexpr uint8_t kRegDone = 2u;
+
+    std::mutex workloopMu_;
+    bool connected = false;
+    uint8_t regState_ = kRegDeferred;
+    bool allowServiceRegister_ = false;
+    bool stopping_ = false;
+    bool pendingPlugRetry_ = false;
+    IOOptionBits deferredRegOptions_ = 0;
+    uint64_t *pageList = nullptr;
+
+public:
+    OSObject *metaCast(const char *cls) override {
+        if (cls && std::strcmp(cls, "ShengExternalDisplay") == 0) return this;
+        return nullptr;
+    }
+
+    void free() override {
+        __atomic_store_n(&stopping_, true, __ATOMIC_RELEASE);
+        delete[] pageList;
+        pageList = nullptr;
+        IOMobileFramebufferLegacy::free();
+    }
+
+    bool isServiceRegistered() const {
+        return __atomic_load_n(&regState_, __ATOMIC_ACQUIRE) != kRegDeferred;
+    }
+
+    bool isPendingPlugRetry() {
+        std::lock_guard<std::mutex> g(workloopMu_);
+        return pendingPlugRetry_;
+    }
+
+    void stop(IOService *provider) override {
+        __atomic_store_n(&stopping_, true, __ATOMIC_RELEASE);
+        gHotplugCbCtx.store(nullptr, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> g(workloopMu_);
+            pendingPlugRetry_ = false;
+            connected = false;
+        }
+        sheng_ext_display_on_stop(this);
+        IOMobileFramebufferLegacy::stop(provider);
+    }
+
+    bool ensureServiceRegistered(IOOptionBits options = 0) {
+        if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE)) return false;
+        uint8_t expected = kRegDeferred;
+        if (!__atomic_compare_exchange_n(&regState_, &expected, kRegPublishing, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return expected == kRegDone;
+        }
+        if (!sheng_ext_display_publish_dt()) {
+            __atomic_store_n(&regState_, kRegDeferred, __ATOMIC_RELEASE);
+            return false;
+        }
+        IOService::registerService(options);
+        __atomic_store_n(&regState_, kRegDone, __ATOMIC_RELEASE);
+        return true;
+    }
+
+    void handleHotplugOnGate(bool plug) {
+        std::lock_guard<std::mutex> g(workloopMu_);
+        if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE)) return;
+        if (plug) {
+            if (connected) {
+                pendingPlugRetry_ = false;
+                return;
+            }
+            connected = true;
+            __atomic_store_n(&allowServiceRegister_, true, __ATOMIC_RELEASE);
+            if (!ensureServiceRegistered(__atomic_load_n(&deferredRegOptions_, __ATOMIC_ACQUIRE))) {
+                connected = false;
+                pendingPlugRetry_ = true;
+                return;
+            }
+            pendingPlugRetry_ = false;
+            gHotplugNotifies.fetch_add(1, std::memory_order_acq_rel);
+        } else {
+            pendingPlugRetry_ = false;
+            connected = false;
+        }
+    }
+
+    bool start(IOService *provider) override {
+        __atomic_store_n(&stopping_, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&allowServiceRegister_, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&regState_, kRegDeferred, __ATOMIC_RELEASE);
+
+        pageList = gFailPageListAlloc ? nullptr : new uint64_t[16];
+        if (!pageList) return false;
+        if (!IOMobileFramebufferLegacy::start(provider)) {
+            delete[] pageList;
+            pageList = nullptr;
+            return false;
+        }
+        uint32_t alwaysReg = 0;
+        if (PE_parse_boot_argn("dp-always-reg", &alwaysReg, sizeof(alwaysReg)) && alwaysReg != 0) {
+            __atomic_store_n(&allowServiceRegister_, true, __ATOMIC_RELEASE);
+            (void)ensureServiceRegistered(__atomic_load_n(&deferredRegOptions_, __ATOMIC_ACQUIRE));
+        }
+        gHotplugCbCtx.store(this, std::memory_order_release);
+        if (gDpReadyAtBoot.load(std::memory_order_acquire)) {
+            handleHotplugOnGate(true);
+        }
+        return true;
+    }
+
+    void registerService(IOOptionBits options = 0) override {
+        __atomic_store_n(&deferredRegOptions_, options, __ATOMIC_RELEASE);
+        if (!__atomic_load_n(&allowServiceRegister_, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+        (void)ensureServiceRegistered(options);
+    }
+};
+
+IOService *sheng_external_display_allocate(void) {
+    return new ShengExternalDisplay;
+}
+
+bool sheng_ext_display_is_registered(IOService *disp) {
+    if (!disp) return false;
+    auto *ext = static_cast<ShengExternalDisplay *>(disp->metaCast("ShengExternalDisplay"));
+    return ext && ext->isServiceRegistered();
+}
+
+bool sheng_ext_display_publish_dt(void) {
+    IOLock *dtLock = __atomic_load_n(&activeExternalDtLock, __ATOMIC_ACQUIRE);
+    if (!dtLock) return false;
+    IOLockLock(dtLock);
+    bool attached = activeExternalDtAttached;
+    if (!attached && activeExternalNub) {
+        IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+        if (dtParent) {
+            activeExternalNub->setName("dispext0", gIODTPlane);
+            attached = activeExternalNub->attachToParent(dtParent, gIODTPlane);
+            activeExternalDtAttached = attached;
+            OSSafeReleaseNULL(dtParent);
+        }
+    }
+    IOLockUnlock(dtLock);
+    return attached;
+}
+
+void sheng_ext_display_on_stop(IOService *disp) {
+    IOLock *dtLock = __atomic_load_n(&activeExternalDtLock, __ATOMIC_ACQUIRE);
+    if (!dtLock) return;
+    IOLockLock(dtLock);
+    if (disp && activeExternalDisplay == disp) {
+        if (activeExternalDtAttached && activeExternalNub) {
+            IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+            if (dtParent) {
+                activeExternalNub->detachFromParent(dtParent, gIODTPlane);
+                OSSafeReleaseNULL(dtParent);
+            }
+            activeExternalDtAttached = false;
+        }
+        activeExternalDisplay = nullptr;
+        activeExternalNub = nullptr;
+    }
+    IOLockUnlock(dtLock);
+}
+
+int sheng_ext_display_attach(void) {
+    IOLock *dtLock = __atomic_load_n(&activeExternalDtLock, __ATOMIC_ACQUIRE);
+    if (!dtLock) {
+        IOLock *cand = IOLockAlloc();
+        if (!cand) return -7;
+        IOLock *expected = nullptr;
+        if (!__atomic_compare_exchange_n(&activeExternalDtLock, &expected, cand, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            IOLockFree(cand);
+            dtLock = expected;
+        } else {
+            dtLock = cand;
+        }
+    }
+    IOLockLock(dtLock);
+    const bool alreadyActive = (activeExternalDisplay != nullptr);
+    IOLockUnlock(dtLock);
+    if (alreadyActive) return 0;
+
+    IOService *parent = IOService::getResourceService();
+    IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+    if (!parent || !dtParent) { OSSafeReleaseNULL(dtParent); return -2; }
+    IOService *extDisp = sheng_external_display_allocate();
+    IOService *extNub = new IOService;
+    int rc = -3;
+    if (extDisp && extNub && extDisp->init() && extNub->init()) {
+        extNub->setName("ShengExternalFramebuffer");
+        const char extType[] = "ext-display-subsystem";
+        OSData *extTypeData = OSData::withBytes(extType, sizeof(extType));
+        if (extNub->attach(parent) && extNub->start(parent)) {
+            bool extDt = false;
+            if (extTypeData && extNub->setProperty("device_type", extTypeData)) {
+                extNub->setProperty("external", kOSBooleanTrue);
+                extNub->setName("dispext0", gIODTPlane);
+                extDt = extNub->attachToParent(dtParent, gIODTPlane);
+            }
+            SInt32 extScore = 0;
+            bool extAttached = false, extStarted = false;
+            if (extDt && extDisp->probe(extNub, &extScore) == extDisp) {
+                extAttached = extDisp->attach(extNub);
+                if (extAttached) {
+                    IOLockLock(dtLock);
+                    activeExternalNub = extNub;
+                    activeExternalDtAttached = extDt;
+                    IOLockUnlock(dtLock);
+                    extStarted = extDisp->start(extNub);
+                }
+            }
+            if (extStarted) {
+                IOLockLock(dtLock);
+                activeExternalDisplay = extDisp;
+                activeExternalNub = extNub;
+                if (activeExternalDtAttached && !sheng_ext_display_is_registered(activeExternalDisplay)) {
+                    activeExternalNub->detachFromParent(dtParent, gIODTPlane);
+                    activeExternalDtAttached = false;
+                }
+                IOLockUnlock(dtLock);
+                extDisp = nullptr;
+                extNub = nullptr;
+                rc = 0;
+            } else {
+                IOLockLock(dtLock);
+                if (activeExternalNub == extNub) {
+                    activeExternalNub = nullptr;
+                    activeExternalDtAttached = false;
+                }
+                IOLockUnlock(dtLock);
+                if (extAttached) extDisp->detach(extNub);
+                if (extDt) extNub->detachFromParent(dtParent, gIODTPlane);
+                extNub->stop(parent);
+                extNub->detach(parent);
+                rc = extDt ? (extAttached ? -6 : -5) : -4;
+            }
+        }
+        OSSafeReleaseNULL(extTypeData);
+    }
+    OSSafeReleaseNULL(extDisp);
+    OSSafeReleaseNULL(extNub);
+    OSSafeReleaseNULL(dtParent);
+    return rc;
+}
+
+struct HarnessFixture {
+    IOService *resources = nullptr;
+    IORegistryEntry *armIo = nullptr;
+    IOService *builtinNub = nullptr;
+    IOService *ownedDisp = nullptr;
+    IOService *ownedNub = nullptr;
+
+    HarnessFixture() {
+        gBootArgs.clear();
+        gFailSuperStart = false;
+        gFailPageListAlloc = false;
+        gFailDtPublish.store(false, std::memory_order_release);
+        gFailLockAlloc.store(false, std::memory_order_release);
+        gSuperRegOptions = 0x5au;
+        gDpReadyAtBoot.store(false, std::memory_order_release);
+        gHotplugCbCtx.store(nullptr, std::memory_order_release);
+        gHotplugNotifies.store(0u, std::memory_order_release);
+        gRegisteredFbServices.store(1u, std::memory_order_release);
+
+        resources = new IOService;
+        IOService::gResourceService = resources;
+        armIo = new IORegistryEntry;
+        gArmIoDtNode = armIo;
+
+        builtinNub = new IOService;
+        const char mainType[] = "display-subsystem";
+        OSData *d = OSData::withBytes(mainType, sizeof(mainType));
+        builtinNub->setProperty("device_type", d);
+        d->release();
+        builtinNub->setName("gop-display", gIODTPlane);
+        builtinNub->attachToParent(armIo, gIODTPlane);
+        CHECK(countRefFb() == 1u);
+    }
+
+    ~HarnessFixture() {
+        IOService *disp = activeExternalDisplay ? activeExternalDisplay : ownedDisp;
+        IOService *nub = activeExternalNub ? activeExternalNub : ownedNub;
+        if (disp) {
+            disp->stop(nub);
+            if (nub) disp->detach(nub);
+            OSSafeReleaseNULL(disp);
+        }
+        if (nub) {
+            if (activeExternalDtAttached) {
+                nub->detachFromParent(armIo, gIODTPlane);
+                activeExternalDtAttached = false;
+            }
+            nub->stop(resources);
+            nub->detach(resources);
+            OSSafeReleaseNULL(nub);
+        }
+        activeExternalDisplay = nullptr;
+        activeExternalNub = nullptr;
+        activeExternalDtAttached = false;
+        builtinNub->detachFromParent(armIo, gIODTPlane);
+        OSSafeReleaseNULL(builtinNub);
+        gArmIoDtNode = nullptr;
+        OSSafeReleaseNULL(armIo);
+        IOService::gResourceService = nullptr;
+        OSSafeReleaseNULL(resources);
+    }
+};
+
+static void testUnpluggedBootAndHotplugCycles() {
+    HarnessFixture fx;
+
+    CHECK(sheng_ext_display_attach() == 0);
+    CHECK(activeExternalDisplay != nullptr && activeExternalNub != nullptr);
+    CHECK(!sheng_ext_display_is_registered(activeExternalDisplay));
+    CHECK(!hasDispext0InDt());
+    CHECK(countRefFb() == 1u && gRegisteredFbServices.load() == 1u);
+    CHECK(activeExternalDisplay->regCalls.load() == 0u);
+    CHECK(activeExternalNub->dtAttachCalls == 1u && activeExternalNub->dtDetachCalls == 1u);
+
+    CHECK(sheng_ext_display_attach() == 0);
+    CHECK(countRefFb() == 1u && gRegisteredFbServices.load() == 1u);
+
+    auto *ext = static_cast<ShengExternalDisplay *>(activeExternalDisplay);
+    ext->handleHotplugOnGate(true);
+    CHECK(sheng_ext_display_is_registered(activeExternalDisplay));
+    CHECK(hasDispext0InDt());
+    CHECK(countRefFb() == 2u && gRegisteredFbServices.load() == 2u);
+    CHECK(ext->regCalls.load() == 1u && ext->lastRegOptions.load() == 0x5au);
+    CHECK(gHotplugNotifies.load() == 1u);
+    CHECK(activeExternalNub->dtAttachCalls == 2u && activeExternalNub->dtDetachCalls == 1u);
+
+    CHECK(sheng_ext_display_publish_dt());
+    ext->handleHotplugOnGate(false);
+    ext->handleHotplugOnGate(true);
+    ext->handleHotplugOnGate(false);
+    ext->handleHotplugOnGate(true);
+    CHECK(sheng_ext_display_is_registered(activeExternalDisplay));
+    CHECK(hasDispext0InDt());
+    CHECK(countRefFb() == 2u && gRegisteredFbServices.load() == 2u);
+    CHECK(ext->regCalls.load() == 1u);
+    CHECK(activeExternalNub->dtAttachCalls == 2u && activeExternalNub->dtDetachCalls == 1u);
+}
+
+static void testDpAlwaysRegOverrideAndRollback() {
+    {
+        HarnessFixture fx;
+        gBootArgs["dp-always-reg"] = 1u;
+        gSuperRegOptions = 0x33u;
+
+        CHECK(sheng_ext_display_attach() == 0);
+        CHECK(sheng_ext_display_is_registered(activeExternalDisplay));
+        CHECK(hasDispext0InDt());
+        CHECK(countRefFb() == 2u && gRegisteredFbServices.load() == 2u);
+        CHECK(activeExternalDisplay->regCalls.load() == 1u && activeExternalDisplay->lastRegOptions.load() == 0x33u);
+        CHECK(activeExternalNub->dtAttachCalls == 1u && activeExternalNub->dtDetachCalls == 0u);
+
+        auto *ext = static_cast<ShengExternalDisplay *>(activeExternalDisplay);
+        ext->handleHotplugOnGate(true);
+        CHECK(countRefFb() == 2u && gRegisteredFbServices.load() == 2u);
+        CHECK(ext->regCalls.load() == 1u && activeExternalNub->dtAttachCalls == 1u);
+    }
+    // dp-always-reg=1 + pageList alloc failure must NEVER call IOService::registerService()!
+    {
+        HarnessFixture fx;
+        gBootArgs["dp-always-reg"] = 1u;
+        gFailPageListAlloc = true;
+        CHECK(sheng_ext_display_attach() == -6);
+        CHECK(activeExternalDisplay == nullptr && activeExternalNub == nullptr);
+        CHECK(!hasDispext0InDt());
+        CHECK(countRefFb() == 1u && gRegisteredFbServices.load() == 1u);
+    }
+    // dp-always-reg=1 + super::start() failure must clean up pageList and never register!
+    {
+        HarnessFixture fx;
+        gBootArgs["dp-always-reg"] = 1u;
+        gFailSuperStart = true;
+        CHECK(sheng_ext_display_attach() == -6);
+        CHECK(activeExternalDisplay == nullptr && activeExternalNub == nullptr);
+        CHECK(!hasDispext0InDt());
+        CHECK(countRefFb() == 1u && gRegisteredFbServices.load() == 1u);
+    }
+}
+
+static void testDtPublishFailureAndRecovery() {
+    HarnessFixture fx;
+    CHECK(sheng_ext_display_attach() == 0);
+    CHECK(!hasDispext0InDt());
+    auto *ext = static_cast<ShengExternalDisplay *>(activeExternalDisplay);
+
+    // Inject DT attach failure on first hotplug: must NOT register service or fire hotplug notify!
+    gFailDtPublish.store(true, std::memory_order_release);
+    ext->handleHotplugOnGate(true);
+    CHECK(!sheng_ext_display_is_registered(activeExternalDisplay));
+    CHECK(!hasDispext0InDt());
+    CHECK(countRefFb() == 1u && gRegisteredFbServices.load() == 1u);
+    CHECK(ext->regCalls.load() == 0u && gHotplugNotifies.load() == 0u);
+    CHECK(ext->isPendingPlugRetry());
+
+    // Clear fault and retry: must publish DT, register once, and notify once!
+    gFailDtPublish.store(false, std::memory_order_release);
+    ext->handleHotplugOnGate(true);
+    CHECK(sheng_ext_display_is_registered(activeExternalDisplay));
+    CHECK(hasDispext0InDt());
+    CHECK(countRefFb() == 2u && gRegisteredFbServices.load() == 2u);
+    CHECK(ext->regCalls.load() == 1u && gHotplugNotifies.load() == 1u);
+    CHECK(!ext->isPendingPlugRetry());
+}
+
+static void testAlreadyPluggedBootAndDeterministicConcurrentHotplug() {
+    {
+        HarnessFixture fx;
+        gDpReadyAtBoot.store(true, std::memory_order_release);
+        CHECK(sheng_ext_display_attach() == 0);
+        CHECK(sheng_ext_display_is_registered(activeExternalDisplay));
+        CHECK(hasDispext0InDt());
+        CHECK(countRefFb() == 2u && gRegisteredFbServices.load() == 2u);
+        CHECK(activeExternalDisplay->regCalls.load() == 1u);
+        CHECK(activeExternalNub->dtAttachCalls == 1u && activeExternalNub->dtDetachCalls == 0u);
+    }
+
+    // Deterministic worker-thread hotplug without main-thread fallback masking missed delivery.
+    for (unsigned iter = 0; iter < 64u; ++iter) {
+        HarnessFixture fx;
+        std::atomic<bool> workerRan{false};
+        std::thread worker([&]() {
+            ShengExternalDisplay *inst = nullptr;
+            while (!inst) {
+                inst = static_cast<ShengExternalDisplay *>(gHotplugCbCtx.load(std::memory_order_acquire));
+            }
+            inst->handleHotplugOnGate(true);
+            workerRan.store(true, std::memory_order_release);
+        });
+        CHECK(sheng_ext_display_attach() == 0);
+        worker.join();
+        CHECK(workerRan.load(std::memory_order_acquire));
+        CHECK(sheng_ext_display_is_registered(activeExternalDisplay));
+        CHECK(hasDispext0InDt());
+        CHECK(countRefFb() == 2u && gRegisteredFbServices.load() == 2u);
+        CHECK(activeExternalDisplay->regCalls.load() == 1u);
+        CHECK(gHotplugNotifies.load() == 1u);
+    }
+}
+
+static void testStopLifecycleAndLockFailure() {
+    // 1. Lock alloc failure aborts attach cleanly without lockless fallback.
+    {
+        HarnessFixture fx;
+        IOLock *savedLock = __atomic_exchange_n(&activeExternalDtLock, nullptr, __ATOMIC_ACQ_REL);
+        gFailLockAlloc.store(true, std::memory_order_release);
+        CHECK(sheng_ext_display_attach() == -7);
+        CHECK(activeExternalDisplay == nullptr && activeExternalNub == nullptr);
+        CHECK(!sheng_ext_display_publish_dt());
+        gFailLockAlloc.store(false, std::memory_order_release);
+        __atomic_store_n(&activeExternalDtLock, savedLock, __ATOMIC_RELEASE);
+    }
+
+    // 2. Real stop() marks stopping_, rejects late hotplug, detaches dispext0, clears globals.
+    {
+        HarnessFixture fx;
+        CHECK(sheng_ext_display_attach() == 0);
+        auto *ext = static_cast<ShengExternalDisplay *>(activeExternalDisplay);
+        IOService *nub = activeExternalNub;
+        fx.ownedDisp = ext;
+        fx.ownedNub = nub;
+        ext->handleHotplugOnGate(true);
+        CHECK(hasDispext0InDt() && countRefFb() == 2u);
+
+        ext->stop(nub);
+        CHECK(activeExternalDisplay == nullptr && activeExternalNub == nullptr);
+        CHECK(!hasDispext0InDt() && countRefFb() == 1u);
+
+        // Late hotplug after stop() must be ignored!
+        const unsigned notifiesBefore = gHotplugNotifies.load();
+        ext->handleHotplugOnGate(true);
+        CHECK(gHotplugNotifies.load() == notifiesBefore);
+        CHECK(!hasDispext0InDt() && countRefFb() == 1u);
+    }
+}
+
+static void testStartFailuresRollbackCleanly() {
+    {
+        HarnessFixture fx;
+        gFailSuperStart = true;
+        CHECK(sheng_ext_display_attach() == -6);
+        CHECK(activeExternalDisplay == nullptr && activeExternalNub == nullptr);
+        CHECK(!hasDispext0InDt());
+        CHECK(countRefFb() == 1u && gRegisteredFbServices.load() == 1u);
+    }
+    {
+        HarnessFixture fx;
+        gFailPageListAlloc = true;
+        CHECK(sheng_ext_display_attach() == -6);
+        CHECK(activeExternalDisplay == nullptr && activeExternalNub == nullptr);
+        CHECK(!hasDispext0InDt());
+        CHECK(countRefFb() == 1u && gRegisteredFbServices.load() == 1u);
+    }
+}
+
+} // namespace mock_iokit
+
+int main() {
+    const unsigned baseLive = mock_iokit::gLiveObjects.load();
+    mock_iokit::testUnpluggedBootAndHotplugCycles();
+    mock_iokit::testDpAlwaysRegOverrideAndRollback();
+    mock_iokit::testDtPublishFailureAndRecovery();
+    mock_iokit::testAlreadyPluggedBootAndDeterministicConcurrentHotplug();
+    mock_iokit::testStopLifecycleAndLockFailure();
+    mock_iokit::testStartFailuresRollbackCleanly();
+    CHECK(mock_iokit::gLiveObjects.load() == baseLive);
+    for (mock_iokit::IOLock *l : mock_iokit::gAllLocks) delete l;
+    mock_iokit::gAllLocks.clear();
+    __atomic_store_n(&mock_iokit::activeExternalDtLock, nullptr, __ATOMIC_RELEASE);
+    std::printf("PASS sheng_ext_display_reg_host (%d checks)\n", mock_iokit::gChecks.load());
+    return 0;
+}
