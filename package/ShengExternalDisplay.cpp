@@ -94,6 +94,7 @@ bool sheng_ext_display_unpublish_dt(IOService *disp) __attribute__((weak_import)
 void sheng_ext_display_on_stop(IOService *disp, bool hwPinned) __attribute__((weak_import));
 IOService *sheng_external_display_allocate(void);
 bool sheng_ext_display_is_registered(IOService *disp);
+bool sheng_ext_display_hw_owned(IOService *disp);
 void sheng_ext_display_stats(uint32_t out[12]);
 }
 
@@ -307,6 +308,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     uint8_t regState_ = kRegDeferred;
     bool allowServiceRegister_ = false;
     bool stopping_ = false;
+    bool superStopped_ = false;
     bool hwOwned_ = false;
     bool pendingPlugRetry_ = false;
     bool pendingPlugAfterStop_ = false;
@@ -1524,7 +1526,7 @@ public:
     void free() override {
         __atomic_store_n(&stopping_, true, __ATOMIC_RELEASE);
         sheng_dp_clear_hotplug_cb(this);
-        if (hwOwned_) {
+        if (__atomic_load_n(&hwOwned_, __ATOMIC_ACQUIRE)) {
             if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
             bool dpuStopped = !pendingDpuStop && !sheng_dp_dpu_is_active();
             if (!dpuStopped) {
@@ -1538,7 +1540,7 @@ public:
                     scratchIova = 0;
                 }
                 OSSafeReleaseNULL(scratchBuf);
-                hwOwned_ = false;
+                __atomic_store_n(&hwOwned_, false, __ATOMIC_RELEASE);
                 if (&sheng_ext_display_on_stop) sheng_ext_display_on_stop(this, false);
             } else {
                 // Hardware still owns DMA4/5 fetch addresses; keep SMMU mappings and backing pinned.
@@ -1563,60 +1565,80 @@ public:
         return __atomic_load_n(&regState_, __ATOMIC_ACQUIRE) != kRegDeferred;
     }
 
+    bool isHardwareOwned() const {
+        return __atomic_load_n(&hwOwned_, __ATOMIC_ACQUIRE);
+    }
+
+    void removeAllTimersLocked(IOWorkLoop *wl) {
+        IOTimerEventSource **timers[6] = {
+            &vblankTimer, &vsyncFallbackTimer, &fenceTimer,
+            &latchTimer, &stopRetryTimer, &plugRetryTimer
+        };
+        for (IOTimerEventSource **tp : timers) {
+            if (*tp) {
+                (*tp)->cancelTimeout();
+                if (wl) wl->removeEventSource(*tp);
+                OSSafeReleaseNULL(*tp);
+            }
+        }
+    }
+
+    bool stopHardwareLocked() {
+        if (!__atomic_load_n(&hwOwned_, __ATOMIC_ACQUIRE)) return true;
+        if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
+        sheng_dp_clear_hotplug_cb(this);
+        bool stopped = false;
+        for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
+            if (sheng_dp_dpu_stop() && !sheng_dp_dpu_is_active()) { stopped = true; break; }
+        }
+        if (stopped) {
+            pendingDpuStop = false;
+            releaseDirectSlots();
+            if (scratchIova && &native_ufs_dpu_map) {
+                native_ufs_dpu_map(kExtScratchSlot, nullptr, 0);
+                scratchIova = 0;
+            }
+            OSSafeReleaseNULL(scratchBuf);
+            __atomic_store_n(&hwOwned_, false, __ATOMIC_RELEASE);
+        } else {
+            pendingDpuStop = true;
+            IOLog("sheng ext: dpu stop failed during stop (keeping slots pinned)\n");
+        }
+        return stopped;
+    }
+
     void stop(IOService *provider) override {
         __atomic_store_n(&stopping_, true, __ATOMIC_RELEASE);
+        bool stopped = true;
         if (IOWorkLoop *loop = getWorkLoop()) {
-            loop->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            loop->runAction([](OSObject *owner, void *a0, void *a1, void *, void *) -> IOReturn {
                 auto *self = static_cast<ShengExternalDisplay *>(owner);
-                if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
-                sheng_dp_clear_hotplug_cb(self);
+                auto *wl = static_cast<IOWorkLoop *>(a0);
+                auto *outStopped = static_cast<bool *>(a1);
                 self->cancelPlugRetry();
                 self->connected = false;
                 self->activePlugToken_ = 0;
                 self->pendingScratch = false;
                 __atomic_store_n(&native_external_display_active, 0u, __ATOMIC_RELEASE);
                 publishExtConnStat(0u);
+                self->removeAllTimersLocked(wl);
+                *outStopped = self->stopHardwareLocked();
                 return kIOReturnSuccess;
-            }, this);
-            if (vblankTimer) { vblankTimer->cancelTimeout(); loop->removeEventSource(vblankTimer); OSSafeReleaseNULL(vblankTimer); }
-            if (vsyncFallbackTimer) { vsyncFallbackTimer->cancelTimeout(); loop->removeEventSource(vsyncFallbackTimer); OSSafeReleaseNULL(vsyncFallbackTimer); }
-            if (fenceTimer) { fenceTimer->cancelTimeout(); loop->removeEventSource(fenceTimer); OSSafeReleaseNULL(fenceTimer); }
-            if (latchTimer) { latchTimer->cancelTimeout(); loop->removeEventSource(latchTimer); OSSafeReleaseNULL(latchTimer); }
-            if (stopRetryTimer) { stopRetryTimer->cancelTimeout(); loop->removeEventSource(stopRetryTimer); OSSafeReleaseNULL(stopRetryTimer); }
-            if (plugRetryTimer) { plugRetryTimer->cancelTimeout(); loop->removeEventSource(plugRetryTimer); OSSafeReleaseNULL(plugRetryTimer); }
+            }, this, loop, &stopped);
         } else {
-            if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
-            sheng_dp_clear_hotplug_cb(this);
             cancelPlugRetry();
             connected = false;
             activePlugToken_ = 0;
             pendingScratch = false;
             __atomic_store_n(&native_external_display_active, 0u, __ATOMIC_RELEASE);
             publishExtConnStat(0u);
+            removeAllTimersLocked(nullptr);
+            stopped = stopHardwareLocked();
         }
-        bool stopped = false;
-        if (hwOwned_) {
-            for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
-                if (sheng_dp_dpu_stop() && !sheng_dp_dpu_is_active()) { stopped = true; break; }
-            }
-            if (stopped) {
-                pendingDpuStop = false;
-                releaseDirectSlots();
-                if (scratchIova && &native_ufs_dpu_map) {
-                    native_ufs_dpu_map(kExtScratchSlot, nullptr, 0);
-                    scratchIova = 0;
-                }
-                OSSafeReleaseNULL(scratchBuf);
-                hwOwned_ = false;
-            } else {
-                pendingDpuStop = true;
-                IOLog("sheng ext: dpu stop failed during stop (keeping slots pinned)\n");
-            }
-        } else {
-            stopped = true;
+        if (!__atomic_exchange_n(&superStopped_, true, __ATOMIC_ACQ_REL)) {
+            if (logicalPM) { PMstop(); logicalPM = false; }
+            IOMobileFramebufferLegacy::stop(provider);
         }
-        if (logicalPM) { PMstop(); logicalPM = false; }
-        IOMobileFramebufferLegacy::stop(provider);
         // Retain across on_stop so releasing the global owning reference never destroys `this`
         // while still inside stop(); the matching release runs as our final action.
         retain();
@@ -1686,9 +1708,10 @@ public:
 
     bool start(IOService *provider) override {
         __atomic_store_n(&stopping_, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&superStopped_, false, __ATOMIC_RELEASE);
         __atomic_store_n(&allowServiceRegister_, false, __ATOMIC_RELEASE);
         __atomic_store_n(&regState_, kRegDeferred, __ATOMIC_RELEASE);
-        hwOwned_ = false;
+        __atomic_store_n(&hwOwned_, false, __ATOMIC_RELEASE);
 
         // Allocate fallible buffers BEFORE IOMobileFramebufferLegacy::start() so a failed
         // start never publishes a service even under dp-always-reg=1.
@@ -1717,52 +1740,43 @@ public:
         }
 
         IOWorkLoop *loop = getWorkLoop();
-        auto cleanupTimers = [&](IOWorkLoop *wl) {
-            IOTimerEventSource **timers[6] = {
-                &vblankTimer, &vsyncFallbackTimer, &fenceTimer,
-                &latchTimer, &stopRetryTimer, &plugRetryTimer
-            };
-            for (IOTimerEventSource **tp : timers) {
-                if (*tp) {
-                    (*tp)->cancelTimeout();
-                    if (wl) wl->removeEventSource(*tp);
-                    OSSafeReleaseNULL(*tp);
-                }
+        if (!loop) {
+            if (!__atomic_exchange_n(&superStopped_, true, __ATOMIC_ACQ_REL)) {
+                if (logicalPM) { PMstop(); logicalPM = false; }
+                IOMobileFramebufferLegacy::stop(provider);
             }
-        };
-        auto addTimer = [&](IOTimerEventSource *&slot, IOTimerEventSource::Action action) -> bool {
-            slot = IOTimerEventSource::timerEventSource(this, action);
-            if (!slot) return false;
-            if (loop->addEventSource(slot) != kIOReturnSuccess) {
-                OSSafeReleaseNULL(slot);
-                return false;
-            }
-            return true;
-        };
-        if (!loop ||
-            !addTimer(vblankTimer, &ShengExternalDisplay::vblankTimerFired) ||
-            !addTimer(vsyncFallbackTimer, &ShengExternalDisplay::fallbackVsyncFired) ||
-            !addTimer(fenceTimer, &ShengExternalDisplay::fenceTimerFired) ||
-            !addTimer(latchTimer, &ShengExternalDisplay::latchTimerFired) ||
-            !addTimer(stopRetryTimer, &ShengExternalDisplay::stopRetryFired) ||
-            !addTimer(plugRetryTimer, &ShengExternalDisplay::plugRetryFired)) {
-            cleanupTimers(loop);
-            if (logicalPM) { PMstop(); logicalPM = false; }
-            IOMobileFramebufferLegacy::stop(provider);
-            IOFreeData(pageList, kExtMaxPages * sizeof(uint64_t));
-            pageList = nullptr;
             return false;
         }
 
-        bool stoppedMidStart = false;
-        loop->runAction([](OSObject *owner, void *a0, void *, void *, void *) -> IOReturn {
+        bool startOk = false;
+        loop->runAction([](OSObject *owner, void *a0, void *a1, void *, void *) -> IOReturn {
             auto *self = static_cast<ShengExternalDisplay *>(owner);
-            auto *outStopped = static_cast<bool *>(a0);
+            auto *wl = static_cast<IOWorkLoop *>(a0);
+            auto *outOk = static_cast<bool *>(a1);
             if (__atomic_load_n(&self->stopping_, __ATOMIC_ACQUIRE)) {
-                *outStopped = true;
+                *outOk = false;
                 return kIOReturnSuccess;
             }
-            self->hwOwned_ = true;
+            auto addTimer = [&](IOTimerEventSource *&slot, IOTimerEventSource::Action action) -> bool {
+                slot = IOTimerEventSource::timerEventSource(self, action);
+                if (!slot) return false;
+                if (wl->addEventSource(slot) != kIOReturnSuccess) {
+                    OSSafeReleaseNULL(slot);
+                    return false;
+                }
+                return true;
+            };
+            if (!addTimer(self->vblankTimer, &ShengExternalDisplay::vblankTimerFired) ||
+                !addTimer(self->vsyncFallbackTimer, &ShengExternalDisplay::fallbackVsyncFired) ||
+                !addTimer(self->fenceTimer, &ShengExternalDisplay::fenceTimerFired) ||
+                !addTimer(self->latchTimer, &ShengExternalDisplay::latchTimerFired) ||
+                !addTimer(self->stopRetryTimer, &ShengExternalDisplay::stopRetryFired) ||
+                !addTimer(self->plugRetryTimer, &ShengExternalDisplay::plugRetryFired)) {
+                self->removeAllTimersLocked(wl);
+                *outOk = false;
+                return kIOReturnSuccess;
+            }
+            __atomic_store_n(&self->hwOwned_, true, __ATOMIC_RELEASE);
             if (&sheng_ext_vblank_register) {
                 sheng_ext_vblank_register(&ShengExternalDisplay::extVblankIsr, self);
             }
@@ -1773,18 +1787,22 @@ public:
                 }
             }
             if (__atomic_load_n(&self->stopping_, __ATOMIC_ACQUIRE)) {
-                if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
-                *outStopped = true;
+                self->removeAllTimersLocked(wl);
+                (void)self->stopHardwareLocked();
+                *outOk = false;
                 return kIOReturnSuccess;
             }
             sheng_dp_set_hotplug_cb_ex(&ShengExternalDisplay::dpHotplugCallback, self,
                                        &ShengExternalDisplay::dpHotplugRetain,
                                        &ShengExternalDisplay::dpHotplugRelease);
+            *outOk = true;
             return kIOReturnSuccess;
-        }, this, &stoppedMidStart);
-        if (stoppedMidStart) {
-            // stop() has already been initiated concurrently; leave timer/PM/super::stop
-            // and pageList teardown to stop()/free() to avoid double-stop or UAF.
+        }, this, loop, &startOk);
+        if (!startOk) {
+            if (!__atomic_exchange_n(&superStopped_, true, __ATOMIC_ACQ_REL)) {
+                if (logicalPM) { PMstop(); logicalPM = false; }
+                IOMobileFramebufferLegacy::stop(provider);
+            }
             return false;
         }
         IOLog("sheng ext: started pm=%u\n", logicalPM ? 1u : 0u);
@@ -2173,6 +2191,11 @@ bool sheng_ext_display_is_registered(IOService *disp) {
     if (!disp) return false;
     auto *ext = static_cast<ShengExternalDisplay *>(disp->metaCast("ShengExternalDisplay"));
     return ext && ext->isServiceRegistered();
+}
+bool sheng_ext_display_hw_owned(IOService *disp) {
+    if (!disp) return false;
+    auto *ext = static_cast<ShengExternalDisplay *>(disp->metaCast("ShengExternalDisplay"));
+    return ext && ext->isHardwareOwned();
 }
 void sheng_ext_display_stats(uint32_t out[12]) {
     if (!out) return;
