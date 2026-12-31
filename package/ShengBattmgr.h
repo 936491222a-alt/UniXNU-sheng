@@ -90,7 +90,8 @@ typedef struct {
     uint8_t smart_chg_clear_unconfirmed; /* 1 when clear failed/timed out and hardware 0x70 is not yet confirmed 0 */
     uint8_t smart_chg_hw_unknown;        /* 1 after GLINK channel reset/degraded sleep until BmSmartChg read-back reconciles */
     uint8_t smart_chg_clear_backoff;     /* refresh cycles remaining before next bounded clear retry */
-    uint8_t smart_chg_clear_rounds;      /* number of failed clear rounds attempted */
+    uint8_t smart_chg_clear_rounds;      /* number of failed clear rounds attempted (capped at 255) */
+    uint8_t smart_chg_clear_alt;         /* independent 0/1 toggle for alternating stage 2 (0x00) / stage 1 */
     int8_t suspend_wanted, suspend_acked, suspend_in_flight; /* -1 none/unknown, 0 disable, 1 enable */
     uint8_t suspend_tries, suspend_verify_pending;
     uint32_t suspend_in_flight_val;
@@ -104,7 +105,7 @@ typedef struct {
     uint32_t thermal_sets;
     int32_t thermal_result;
     uint32_t fcc_wanted, fcc_acked, fcc_in_flight;
-    uint8_t fcc_tries, fcc_timeout_dirty, fcc_verify_pending;
+    uint8_t fcc_tries, fcc_timeout_dirty, fcc_verify_pending, fcc_derate_guard;
     uint32_t fcc_sets;
     int32_t fcc_result;
 } ShengBattmgr;
@@ -161,8 +162,11 @@ void sheng_battmgr_retry_clear(ShengBattmgr *b);
 uint32_t sheng_battmgr_thermal_level_max(const ShengBattmgr *b);
 /* Queue ADSP BATT_CHG_CTRL_LIM (prop 10): < 0 unmanaged, 0..max_level active. */
 void sheng_battmgr_set_thermal_level(ShengBattmgr *b, int level);
-/* Queue ADSP BATT_CONSTANT_CURRENT (prop 12): 0 unmanaged, else clamped to 300000..22000000 uA. */
+/* Queue ADSP BATT_CONSTANT_CURRENT (prop 12): 0 unmanaged (preserves fcc_derate_guard if an active
+ * derate was unconfirmed), else clamped to 300000..22000000 uA. */
 void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua);
+/* Explicitly clear fcc_derate_guard when external power disconnects or thermal throttling is disabled. */
+void sheng_battmgr_clear_fcc_derate_guard(ShengBattmgr *b);
 /* Non-zero while any request (read or write) is awaiting an ADSP reply. */
 int sheng_battmgr_busy(const ShengBattmgr *b);
 /* Returns BmSleepPending (0) while 0x70 write/verify/derate-gated clear is in progress,

@@ -843,6 +843,27 @@ int main(void)
         /* After round 5, stage is 2 (odd round) and backoff is 24. Explicit wake retry_clear()
          * fires immediately while preserving stage 2 (0x00) and recovers when ADSP answers! */
         CHECK(b.smart_chg_clear_stage == 2u && b.smart_chg_clear_backoff == 24u);
+        /* P1-R3-C3 regression: even when smart_chg_clear_rounds saturates at 255, alternating
+         * stage MUST continue toggling 2 <-> 1 instead of freezing on stage 2 forever! */
+        b.smart_chg_clear_rounds = 255u;
+        b.smart_chg_clear_alt = 1u;
+        b.smart_chg_clear_backoff = 1u;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        CHECK(b.suspend_wanted == 0 && b.smart_chg_clear_stage == 2u);
+        while (b.suspend_wanted == 0) {
+            CHECK(sheng_battmgr_next(&b, request) == 24);
+            answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        }
+        CHECK(b.smart_chg_clear_rounds == 255u && b.smart_chg_clear_stage == 1u);
+        b.smart_chg_clear_backoff = 1u;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        CHECK(b.suspend_wanted == 0 && b.smart_chg_clear_stage == 1u);
+        while (b.suspend_wanted == 0) {
+            CHECK(sheng_battmgr_next(&b, request) == 24);
+            answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        }
+        CHECK(b.smart_chg_clear_rounds == 255u && b.smart_chg_clear_stage == 2u);
+
         smart_chg_zero_clears = 1;
         sheng_battmgr_retry_clear(&b);
         CHECK(b.suspend_wanted == 0 && b.smart_chg_clear_stage == 2u && b.smart_chg_clear_backoff == 0u);
@@ -948,7 +969,14 @@ int main(void)
         CHECK(b.fcc_acked == 0u && b.fcc_verify_pending == 1u);
         CHECK(sheng_battmgr_suspend_settled(&b) == BmSleepPending &&
               sheng_battmgr_sleep_settled(&b, 1, 1) == BmSleepPending);
-        /* Verify cycle reads BmChargeCurrent == 6 A (> 2 A) -> rejects stale ACK, keeps 0x70 held! */
+        /* Verify cycle reads BmChargeCurrent == 6 A (> 2 A) with a concurrent OP_NOTIFICATION
+         * queued mid-verify (P1-R3-C2): MUST reject stale ACK, keep 0x70 held, AND NOT reset fcc_tries! */
+        {
+            uint8_t notif[12];
+            put32(notif, SHENG_BATTMGR_OWNER); put32(notif + 4, SHENG_BATTMGR_TYPE_NOTIFY);
+            put32(notif + 8, SHENG_BATTMGR_OP_NOTIFICATION);
+            CHECK(sheng_battmgr_receive(&b, notif, 12) == BmNotified);
+        }
         run_cycle(&b);
         CHECK(b.fcc_acked == 0u && b.fcc_timeout_dirty == 1u && b.fcc_tries == 1u &&
               board[SHENG_BATTMGR_SMART_CHG] == 2);
@@ -970,7 +998,49 @@ int main(void)
         CHECK(board[SHENG_BATTMGR_SMART_CHG] == 0 &&
               sheng_battmgr_suspend_settled(&b) == BmSleepConfirmed);
 
-        /* 13d. P0-C2 regression: GLINK disconnect/reopen MUST NOT orphan active hardware 0x70! */
+        /* 13e. P0-R3-C1 regression: degraded wake clearing fcc_wanted=0 while a derate was unconfirmed
+         * MUST latch fcc_derate_guard so 0x70 disable stays held until a fresh valid FCC is confirmed! */
+        sheng_battmgr_init(&b);
+        b.cycles_done = 1;
+        board[SHENG_BATTMGR_SMART_CHG] = 0;
+        sheng_battmgr_set_charge_limit(&b, 60);
+        CHECK(sheng_battmgr_next(&b, request) == 24); answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        CHECK(b.charge_suspended_by_us == 1 && board[SHENG_BATTMGR_SMART_CHG] == 2);
+        sheng_battmgr_set_fcc_ua(&b, 2000000u);
+        sheng_battmgr_set_charge_limit(&b, 0);
+        /* Wake arrives BEFORE 2 A is confirmed (and temperature is invalid, so no new FCC is pushed):
+         * set_fcc_ua(0) latches fcc_derate_guard=1 -> 0x70 disable MUST NOT fire! */
+        sheng_battmgr_set_fcc_ua(&b, 0u);
+        CHECK(b.fcc_derate_guard == 1u && sheng_battmgr_next(&b, request) == 0);
+        CHECK(sheng_battmgr_suspend_settled(&b) == BmSleepDegraded &&
+              sheng_battmgr_sleep_settled(&b, 1, 1) == BmSleepDegraded);
+        /* Once valid temperature recovers and pushes & confirms a safe FCC (3 A), 0x70 releases! */
+        sheng_battmgr_set_fcc_ua(&b, 3000000u);
+        CHECK(sheng_battmgr_next(&b, request) == 24 &&
+              le32(request + 8) == SHENG_BATTMGR_OP_BATTERY_SET &&
+              le32(request + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT &&
+              le32(request + 20) == 3000000u);
+        answer(request, reply); sheng_battmgr_receive(&b, reply, 24);
+        CHECK(b.fcc_acked == 3000000u && b.fcc_derate_guard == 0u);
+        CHECK(sheng_battmgr_next(&b, request) == 24 &&
+              le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
+              le32(request + 16) == SHENG_BATTMGR_SMART_CHG &&
+              le32(request + 20) == SHENG_SMART_CHG_NAV_DISABLE);
+        answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        CHECK(board[SHENG_BATTMGR_SMART_CHG] == 0 && sheng_battmgr_suspend_settled(&b) == BmSleepConfirmed);
+
+        /* 13d. P0-C2 + P1-R3-C4 regression: GLINK disconnect/reopen MUST NOT orphan active hardware 0x70,
+         * and smart_chg_hw_unknown=1 alone (even when previously idle) MUST NOT report BmSleepConfirmed! */
+        sheng_battmgr_init(&b);
+        sheng_battmgr_channel_reset(&b);
+        CHECK(b.smart_chg_hw_unknown == 1u && b.smart_chg_clear_unconfirmed == 0u);
+        CHECK(sheng_battmgr_suspend_settled(&b) == BmSleepDegraded);
+        sheng_battmgr_refresh(&b, 0);
+        CHECK(sheng_battmgr_suspend_settled(&b) == BmSleepPending);
+        board[SHENG_BATTMGR_SMART_CHG] = 0;
+        run_cycle(&b);
+        CHECK(b.smart_chg_hw_unknown == 0u && sheng_battmgr_suspend_settled(&b) == BmSleepConfirmed);
+
         sheng_battmgr_init(&b);
         b.cycles_done = 1;
         board[SHENG_BATTMGR_SMART_CHG] = 0;

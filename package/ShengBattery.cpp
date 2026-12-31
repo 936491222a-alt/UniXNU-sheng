@@ -257,7 +257,7 @@ class ShengBattery : public IOPMPowerSource {
             }
             if (!settled) {
                 __atomic_store_n(&self->sleepDegradedRecoveryPending, 1u, __ATOMIC_RELEASE);
-                IOLog("sheng battery: WillSleep settle DEGRADED timeout after 2500ms (seq=%llu) — wake recovery armed\n",
+                IOLog("sheng battery: WillSleep settle timeout (DEGRADED) after 2500ms (seq=%llu) — wake recovery armed\n",
                       (unsigned long long)seq);
             }
         } else if (message == kIOMessageSystemHasPoweredOn || message == kIOMessageSystemWillNotSleep) {
@@ -1060,6 +1060,9 @@ class ShengBattery : public IOPMPowerSource {
         }
 #endif
         const int change = sheng_battmgr_power_change(&lastExternal, s.external_known, s.external);
+        if (s.external_known && (!s.external || !chargeThermalEnabled)) {
+            sheng_battmgr_clear_fcc_derate_guard(&bm);
+        }
         if (chargeThermalEnabled && s.external_known) {
             const bool ext = s.external != 0;
             if (change == BmPowerConnected || change == BmPowerDisconnected || (ext && !chargeThermal.active)) {
