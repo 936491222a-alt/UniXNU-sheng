@@ -29,6 +29,20 @@ with tempfile.TemporaryDirectory(prefix='sheng-dp-host-') as tmp:
         if res.returncode != 0:
             raise SystemExit(f'FAIL: sheng dp host tests ({compiler} run)')
         print(f'{compiler}: {res.stdout.strip()}')
+    reg_exe = tmp_path / 'sheng-ext-display-reg-host'
+    reg_build = subprocess.run(
+        ['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
+         '-fsanitize=address,undefined', '-pthread',
+         str(PACKAGE / 'tests/sheng_ext_display_reg_host.cpp'), '-o', str(reg_exe)],
+        capture_output=True, text=True)
+    if reg_build.returncode != 0:
+        sys.stderr.write(reg_build.stderr)
+        raise SystemExit('FAIL: sheng ext display reg host test (c++ build)')
+    reg_res = subprocess.run([str(reg_exe)], capture_output=True, text=True)
+    sys.stderr.write(reg_res.stderr)
+    if reg_res.returncode != 0:
+        raise SystemExit('FAIL: sheng ext display reg host test (c++ run)')
+    print(f'c++: {reg_res.stdout.strip()}')
 
 # Verify Phase 1 & Phase 2 wiring and safety invariants across board files.
 dp_src = (PACKAGE / 'ShengDp.cpp').read_text()
@@ -82,7 +96,9 @@ for marker in ('sheng_i2c_hub2_xfer', 'addr == kAddress', 'hub2XferAction', 'loo
         raise SystemExit(f'FAIL: AppleARMBacklight.cpp missing {marker!r}')
 
 ldp_src = (PACKAGE / 'LegacyDisplayProbe.cpp').read_text()
-for marker in ('sheng_dp_probe', 'sheng_external_display_static_init', 'sheng_ext_display_attach', 'dispext0'):
+for marker in ('sheng_dp_probe', 'sheng_external_display_static_init', 'sheng_ext_display_attach',
+               'sheng_ext_display_publish_dt', 'sheng_ext_display_is_registered', 'sheng_ext_display_on_stop',
+               'detachFromParent(dtParent, gIODTPlane)', 'dispext0', 'XNU_TARGET_OS_OSX'):
     if marker not in ldp_src:
         raise SystemExit(f'FAIL: LegacyDisplayProbe.cpp missing {marker!r}')
 
@@ -180,11 +196,26 @@ for marker in (
     'native_dpu_set_scanout_slot',
     'native_dpu_retain_ubwc_companion',
     'native_dpu_ubwc_companion_matches',
+    'native_dpu_ubwc_companion_matches_layout',
+    'native_legacy_surface_plane_stride',
+    'native_legacy_surface_plane_offset',
+    'extSurfaceStride',
+    'extSurfacePlaneOffsetValid',
+    'extValidateSurfaceLayout',
     'sheng_dp_ubwc_covers',
     'sheng_dp_dpu_flip_ubwc',
+    'dp-always-reg',
+    'ensureServiceRegistered',
+    'sheng_ext_display_publish_dt',
+    'sheng_ext_display_is_registered',
+    'sheng_ext_display_on_stop',
+    'plugRetryTimer',
 ):
     if marker not in ext_src:
         raise SystemExit(f'FAIL: ShengExternalDisplay.cpp missing {marker!r}')
+ensure_fn = ext_src[ext_src.index('bool ensureServiceRegistered('):ext_src.index('bool start(IOService *provider)')]
+if ensure_fn.index('sheng_ext_display_publish_dt()') > ensure_fn.index('IOService::registerService(options)'):
+    raise SystemExit('FAIL: ensureServiceRegistered() must publish dispext0 in gIODTPlane BEFORE IOService::registerService()')
 board_toml = (ROOT / 'board.toml').read_text()
 if '"dp=3"' not in board_toml:
     raise SystemExit('FAIL: board.toml macOS kernel_args missing "dp=3"')
@@ -257,10 +288,23 @@ def extract_brace_block(src, signature):
         end += 1
     return src[start:end]
 
-# Exercise real ShengExternalDisplay stop-pin (B1) and UBWC slot-matching/selection (M7/M8) methods.
+# Exercise real ShengExternalDisplay layout validation, stop-pin (B1), and UBWC slot-matching/selection (M7/M8) methods.
 with tempfile.TemporaryDirectory() as tmp:
     t = Path(tmp)
+    if ext_src.count("= extSurfaceStride(surface, fmt, planes);") != 2:
+        raise SystemExit("external validation and submission must agree on the pitch")
+    if ext_src.count("extSurfacePlaneOffsetValid(surface, fmt, planes)") != 2:
+        raise SystemExit("external validation and submission must agree on plane 0 offset check")
+    if "if (slotIdx == -2)" not in ext_src:
+        raise SystemExit("kickOnce() must reject unmappable registered UBWC (-2) without linear/scratch fallback")
     ext_inc = '\n\n'.join([
+        extract_brace_block(ext_src, 'inline uint64_t extSurfaceStride(').replace(
+            '&native_legacy_surface_plane_stride', 'native_legacy_surface_plane_stride'),
+        extract_brace_block(ext_src, 'inline bool extSurfacePlaneOffsetValid(').replace(
+            '&native_legacy_surface_plane_offset', 'native_legacy_surface_plane_offset'),
+        extract_brace_block(ext_src, 'inline bool extIsBgra('),
+        extract_brace_block(ext_src, 'inline bool extIsHalf('),
+        extract_brace_block(ext_src, 'inline bool extValidateSurfaceLayout('),
         extract_brace_block(ext_src, 'void releaseDirectSlots()'),
         extract_brace_block(ext_src, 'bool tryStopDpuAndReleaseSlots()'),
         extract_brace_block(ext_src, 'bool directSlotMatchesUbwc('),
@@ -271,6 +315,7 @@ with tempfile.TemporaryDirectory() as tmp:
     ext_cpp.write_text(r'''#include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include "ShengDpCore.h"
 
 using addr64_t = uint64_t;
@@ -284,13 +329,18 @@ constexpr unsigned kExtMaxPages = 8192;
 
 struct OSObject {
     int refs = 1;
+    virtual ~OSObject() = default;
     void retain() { ++refs; }
     void release() { assert(refs > 0); --refs; }
+    virtual OSObject *metaCast(const char *) { return nullptr; }
 };
 struct IOMemoryDescriptor : OSObject {
     uint64_t pa = 0;
     uint64_t len = 4096;
     int prepares = 0;
+    OSObject *metaCast(const char *cls) override {
+        return (cls && std::strcmp(cls, "IOMemoryDescriptor") == 0) ? this : nullptr;
+    }
     IOReturn prepare() { ++prepares; return kIOReturnSuccess; }
     void complete() { assert(prepares > 0); --prepares; }
     IOByteCount getLength() const { return len; }
@@ -300,6 +350,28 @@ struct IOMemoryDescriptor : OSObject {
         return pa + off;
     }
 };
+static IOMemoryDescriptor *gSurfDesc = nullptr;
+static uint64_t gSurfW = 3840u, gSurfH = 2160u, gSurfStride = 3840u, gSurfAlloc = 3840u * 2160u * 4u;
+static uint32_t gSurfFmt = 0x26424741u, gSurfPlanes = 1u;
+static uint64_t planePitch = 15360u;
+static uint64_t planeOffset = 0u;
+static IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *) { return gSurfDesc; }
+static uint64_t native_legacy_surface_width(OSObject *) { return gSurfW; }
+static uint64_t native_legacy_surface_height(OSObject *) { return gSurfH; }
+static uint64_t native_legacy_surface_stride(OSObject *) { return gSurfStride; }
+static uint64_t native_legacy_surface_allocation(OSObject *) { return gSurfAlloc; }
+static uint32_t native_legacy_surface_format(OSObject *) { return gSurfFmt; }
+static uint32_t native_legacy_surface_planes(OSObject *) { return gSurfPlanes; }
+static uint64_t (*native_legacy_surface_plane_stride)(OSObject *, uint32_t) =
+    [](OSObject *, uint32_t i) { assert(i == 0u); return planePitch; };
+static uint64_t (*native_legacy_surface_plane_offset)(OSObject *, uint32_t) =
+    [](OSObject *, uint32_t i) { assert(i == 0u); return planeOffset; };
+static bool native_legacy_surface_bounds_bpp(uint32_t w, uint32_t h, uint32_t bpp, uint64_t stride,
+                                             uint64_t alloc, uint64_t descLen) {
+    if (!w || !h || stride < static_cast<uint64_t>(w) * bpp) return false;
+    const uint64_t need = stride * h;
+    return alloc >= need && descLen >= need;
+}
 #define OSSafeReleaseNULL(p) do { if (p) { (p)->release(); (p) = nullptr; } } while (0)
 struct IOTimerEventSource {
     unsigned cancels = 0, timeouts = 0, lastMs = 0;
@@ -314,6 +386,7 @@ static unsigned gUnmaps = 0;
 static bool gStopSucceeds = true;
 static IOMemoryDescriptor *gRegComp = nullptr;
 static bool gRegReady = false;
+static bool gFailRetainComp = false;
 static uint32_t gRegTotal = 0, gRegOff = 0, gRegPitch = 0, gRegFlag = 0;
 
 static uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
@@ -334,7 +407,7 @@ static bool sheng_dp_dpu_stop(void) { return gStopSucceeds; }
 static bool native_dpu_ubwc_ready(void) { return true; }
 static bool native_dpu_retain_ubwc_companion(uint64_t, IOMemoryDescriptor **out_comp,
                                              uint32_t *tot, uint32_t *off, uint32_t *pitch, uint32_t *flag) {
-    if (!gRegReady || !out_comp) return false;
+    if (!gRegReady || gFailRetainComp || !out_comp) return false;
     *out_comp = gRegComp;
     if (gRegComp) { gRegComp->retain(); gRegComp->prepare(); }
     if (tot) *tot = gRegTotal;
@@ -353,6 +426,12 @@ static bool native_dpu_query_ubwc_surface(uint64_t, uint32_t *tot, uint32_t *off
 }
 static bool native_dpu_ubwc_companion_matches(uint64_t, const IOMemoryDescriptor *comp_desc, bool cur_active) {
     return (gRegReady == cur_active) && (!gRegReady || gRegComp == comp_desc);
+}
+static bool native_dpu_ubwc_companion_matches_layout(uint64_t, const void *comp_desc, bool cur_active,
+                                                     uint32_t tot, uint32_t off, uint32_t pitch, uint32_t flag) {
+    return (gRegReady == cur_active) &&
+           (!gRegReady || (gRegComp == comp_desc && gRegTotal == tot && gRegOff == off &&
+                           gRegPitch == pitch && gRegFlag == flag));
 }
 
 struct ExtHarness {
@@ -382,6 +461,42 @@ struct ExtHarness {
 int main() {
     ExtHarness h{};
     OSObject surf{};
+    // 0. Real layout validation & stride / plane-offset bounds checks (#380 + P2 hardening).
+    IOMemoryDescriptor desc4k{}; desc4k.pa = 0x80000000ull; desc4k.len = 15360u * 2160u;
+    gSurfDesc = &desc4k; gSurfW = 3840u; gSurfH = 2160u; gSurfStride = 3840u;
+    gSurfAlloc = 15360u * 2160u; gSurfFmt = 0x26424741u; gSurfPlanes = 1u;
+    planePitch = 15360u; planeOffset = 0u;
+    uint64_t outStride = 0;
+    assert(h.extValidateSurfaceLayout(&surf, 3840u, 2160u, &outStride) && outStride == 15360u);
+    // Non-zero plane 0 offset must be rejected.
+    planeOffset = 4096u;
+    assert(!h.extValidateSurfaceLayout(&surf, 3840u, 2160u));
+    planeOffset = 0u;
+    // Unaligned stride (15361) must be rejected; max 4-byte aligned (65532) passes when alloc/desc fit.
+    planePitch = 15361u; gSurfAlloc = 15361u * 2160u; desc4k.len = gSurfAlloc;
+    assert(!h.extValidateSurfaceLayout(&surf, 3840u, 2160u));
+    planePitch = 65532u; gSurfAlloc = 65532u * 4u; desc4k.len = gSurfAlloc;
+    assert(h.extValidateSurfaceLayout(&surf, 16u, 4u, &outStride) && outStride == 65532u);
+    // 65535 (unaligned) and 65536 (> 0xffff) must be rejected.
+    planePitch = 65535u; gSurfAlloc = 65535u * 4u; desc4k.len = gSurfAlloc;
+    assert(!h.extValidateSurfaceLayout(&surf, 16u, 4u));
+    planePitch = 65536u; gSurfAlloc = 65536u * 4u; desc4k.len = gSurfAlloc;
+    assert(!h.extValidateSurfaceLayout(&surf, 16u, 4u));
+    // Short descriptor must be rejected.
+    planePitch = 15360u; gSurfAlloc = 15360u * 2160u; desc4k.len = 15360u * 2160u - 4096u;
+    assert(!h.extValidateSurfaceLayout(&surf, 3840u, 2160u));
+    // Stride helper fallbacks (planes=0, BGRA, RGhA, zero plane pitch, missing symbol).
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 1u) == 15360u);
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 0u) == 3840u);
+    assert(h.extSurfaceStride(&surf, 0x42475241u, 0u) == 3840u);
+    assert(h.extSurfaceStride(&surf, 0x52476841u, 0u) == 3840u);
+    planePitch = 0u;
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 1u) == 3840u);
+    auto savedPlaneFn = native_legacy_surface_plane_stride;
+    native_legacy_surface_plane_stride = nullptr;
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 1u) == 3840u);
+    native_legacy_surface_plane_stride = savedPlaneFn;
+
     IOMemoryDescriptor linMem{}; linMem.pa = 0x80000000ull; linMem.len = 1920u * 1080u * 4u;
     const uint32_t off1 = 0x10000u, pitch1 = 1920u * 4u, flag1 = 192u, tot1 = off1 + pitch1 * 1088u;
     IOMemoryDescriptor compA{}; compA.pa = 0x90000000ull; compA.len = tot1;
@@ -395,7 +510,6 @@ int main() {
     h.shownSlot = s0;
 
     // 2. Replace companion A with companion B while s0 is live (shownSlot).
-    //    mapDirectSlot() MUST NOT return stale s0; it must keep s0 pinned and map B into another slot!
     gRegComp = &compB;
     const int s1 = h.mapDirectSlot(&surf, &linMem);
     assert(s1 >= 0 && s1 != s0 && h.directSlots[s0].compMemory == &compA && h.directSlots[s1].compMemory == &compB);
@@ -403,21 +517,38 @@ int main() {
     assert(compA.refs == 2 && compB.refs == 2);
 
     // 3. Same descriptor compB with changed layout metadata must fail directSlotMatchesUbwc() and remap!
-    h.shownSlot = s1; // s1 live with old layout; s0 is now retired!
+    h.shownSlot = s1;
     gRegOff = off1 + 0x4000u; gRegTotal = gRegOff + pitch1 * 1088u; compB.len = gRegTotal;
     assert(!h.directSlotMatchesUbwc(h.directSlots[s1]));
     const int s2 = h.mapDirectSlot(&surf, &linMem);
     assert(s2 >= 0 && s2 != s1 && h.directSlots[s2].ubwc.pixel_offset == gRegOff);
-    assert(h.directSlots[s1].compMemory == &compB); // live stale slot s1 kept pinned
+    assert(h.directSlots[s1].compMemory == &compB);
 
-    // 4. Failed sheng_dp_dpu_stop() MUST NOT unmap or release direct slots and MUST arm retry timer.
+    // 4. Oversized (> 32 MiB) 4K UBWC companion MUST return -2 and NEVER fall back to linear scanout!
+    h.activeWidth = 3840u; h.activeHeight = 2160u;
+    OSObject surf4k{};
+    IOMemoryDescriptor lin4k{}; lin4k.pa = 0x84000000ull; lin4k.len = 3840u * 2160u * 4u;
+    const uint32_t off4k = 139264u, pitch4k = 15616u, flag4k = 256u, tot4k = off4k + pitch4k * 2160u;
+    assert(tot4k > kExtMaxPages * 4096u);
+    IOMemoryDescriptor comp4k{}; comp4k.pa = 0x94000000ull; comp4k.len = tot4k;
+    gRegReady = true; gRegComp = &comp4k; gRegTotal = tot4k; gRegOff = off4k; gRegPitch = pitch4k; gRegFlag = flag4k;
+    assert(h.mapDirectSlot(&surf4k, &lin4k) == -2);
+    assert(comp4k.refs == 1 && comp4k.prepares == 0 && lin4k.refs == 1 && lin4k.prepares == 0);
+
+    // 5. Registered UBWC whose retain/prepare fails must also return -2 (forbid linear scanout)!
+    gFailRetainComp = true;
+    assert(h.mapDirectSlot(&surf4k, &lin4k) == -2);
+    assert(lin4k.refs == 1 && lin4k.prepares == 0);
+    gFailRetainComp = false;
+
+    // 6. Failed sheng_dp_dpu_stop() MUST NOT unmap or release direct slots and MUST arm retry timer.
     gStopSucceeds = false;
     const unsigned unmapsBefore = gUnmaps;
     assert(!h.tryStopDpuAndReleaseSlots());
     assert(h.pendingDpuStop && h.timer.timeouts == 1u && h.timer.lastMs == 100u);
     assert(gUnmaps == unmapsBefore && h.directSlots[s1].surface == &surf && gSlotMapped[kExtSmmuSlotBase + s1] != 0u);
 
-    // 5. Once stop succeeds, tryStopDpuAndReleaseSlots() cancels retry and cleanly releases all slots.
+    // 7. Once stop succeeds, tryStopDpuAndReleaseSlots() cancels retry and cleanly releases all slots.
     gStopSucceeds = true;
     assert(h.tryStopDpuAndReleaseSlots());
     assert(!h.pendingDpuStop && h.timer.cancels == 1u && h.shownSlot == -1 && h.pendingSlot == -1);
@@ -425,7 +556,7 @@ int main() {
     assert(surf.refs == 1 && linMem.refs == 1 && linMem.prepares == 0);
     assert(compA.refs == 1 && compA.prepares == 0 && compB.refs == 1 && compB.prepares == 0);
 
-    std::printf("PASS: ShengExternalDisplay stop-pin and UBWC slot match/selection host test\n");
+    std::printf("PASS: ShengExternalDisplay layout/UBWC-guard/stop-pin host test\n");
     return 0;
 }
 ''')
