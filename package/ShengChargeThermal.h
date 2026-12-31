@@ -416,8 +416,6 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
     if (in->usb_valid) {
         if (in->usb_mc >= 60000) st->usb_hot = 1u;
         else if (in->usb_mc <= 55000) st->usb_hot = 0u;
-    } else {
-        st->usb_hot = 0u;
     }
 
     uint32_t eff_fcc = st->sic_fcc_ua;

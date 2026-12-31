@@ -360,12 +360,17 @@ static void test_sic_bat_pid_all_profiles_and_jeita(void) {
     sheng_ct_step(&st, &in, &out);
     CHECK(out.jeita_tier == 0u);
 
-    /* 5. USB connector NTC >= 60 C caps FCC <= 1000 mA until <= 55 C. */
+    /* 5. USB connector NTC >= 60 C caps FCC <= 1000 mA until <= 55 C; invalid read preserves latched usb_hot. */
     in.battery_mc = 30000;
     in.usb_valid = 1u;
     in.usb_mc = 60500;
     sheng_ct_step(&st, &in, &out);
     CHECK(out.usb_hot == 1u && out.fcc_ua <= 1000000u);
+    in.usb_valid = 0u;
+    in.usb_mc = SHENG_CT_TEMP_NONE;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.usb_hot == 1u && out.fcc_ua <= 1000000u);
+    in.usb_valid = 1u;
     in.usb_mc = 56000;
     sheng_ct_step(&st, &in, &out);
     CHECK(out.usb_hot == 1u && out.fcc_ua <= 1000000u);
@@ -436,6 +441,34 @@ static void test_battmgr_op_battery_set(void) {
     put32_u(resp + 20, 0u);
     CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
     CHECK(b.fcc_acked == 5000000u && b.fcc_sets == 1u && sheng_battmgr_next(&b, req) == 0u);
+
+    /* Lowering thermal level + lowering FCC (e.g. WillSleep -> CHG_ONLY) must send lower FCC first. */
+    sheng_battmgr_set_thermal_level(&b, 0);
+    sheng_battmgr_set_fcc_ua(&b, 3600000u);
+    CHECK(sheng_battmgr_next(&b, req) == 24u);
+    CHECK(le32_u(req + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT && le32_u(req + 20) == 3600000u);
+    /* If FCC write fails all 3 tries, thermal level 12 is conservatively held instead of dropping to 0. */
+    sheng_battmgr_timeout(&b);
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT);
+    sheng_battmgr_timeout(&b);
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT);
+    sheng_battmgr_timeout(&b);
+    CHECK(sheng_battmgr_next(&b, req) == 0u);
+    /* Once a new lower FCC succeeds, thermal_level=0 is immediately released. */
+    sheng_battmgr_set_fcc_ua(&b, 3500000u);
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT);
+    put32_u(resp + 12, SHENG_BATTMGR_PROP_CHARGE_CURRENT);
+    put32_u(resp + 16, 3500000u);
+    put32_u(resp + 20, 0u);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(b.fcc_acked == 3500000u);
+    CHECK(sheng_battmgr_next(&b, req) == 24u &&
+          le32_u(req + 16) == SHENG_BATTMGR_PROP_THERMAL_LEVEL && le32_u(req + 20) == 0u);
+    put32_u(resp + 12, SHENG_BATTMGR_PROP_THERMAL_LEVEL);
+    put32_u(resp + 16, 0u);
+    put32_u(resp + 20, 0u);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(b.thermal_acked == 0 && sheng_battmgr_next(&b, req) == 0u);
 }
 
 static void test_thermal_bypass_v2(void) {

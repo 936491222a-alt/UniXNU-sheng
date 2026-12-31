@@ -238,7 +238,14 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         b->suspend_tries++;
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
-    if (b->thermal_wanted >= 0 && b->thermal_wanted != b->thermal_acked && b->thermal_tries < 3) {
+    const int thermal_due = b->thermal_wanted >= 0 && b->thermal_wanted != b->thermal_acked && b->thermal_tries < 3;
+    const int fcc_due = b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked && b->fcc_tries < 3;
+    const int fcc_lower_pending = b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked &&
+        (b->fcc_acked == 0u || b->fcc_wanted < b->fcc_acked);
+    const int lowering_thermal = (b->thermal_acked >= 0 && b->thermal_wanted < b->thermal_acked) ||
+        (b->thermal_acked < 0 && b->thermal_wanted == 0);
+    const int hold_thermal_for_fcc = thermal_due && lowering_thermal && fcc_lower_pending;
+    if (thermal_due && !hold_thermal_for_fcc) {
         header(out, SHENG_BATTMGR_OP_BATTERY_SET);
         put32(out + 12, 0);
         put32(out + 16, SHENG_BATTMGR_PROP_THERMAL_LEVEL);
@@ -248,7 +255,7 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         b->thermal_tries++;
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
-    if (b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked && b->fcc_tries < 3) {
+    if (fcc_due) {
         header(out, SHENG_BATTMGR_OP_BATTERY_SET);
         put32(out + 12, 0);
         put32(out + 16, SHENG_BATTMGR_PROP_CHARGE_CURRENT);

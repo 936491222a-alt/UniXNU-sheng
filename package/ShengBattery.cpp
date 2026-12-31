@@ -173,16 +173,54 @@ class ShengBattery : public IOPMPowerSource {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     int rootAcSent = -1;    // the AC state last sent to IOPMrootDomain, -1 until first known reading
     IONotifier *sleepNotifier = nullptr;
-    volatile uint32_t wakePending = 0, sleepPending = 0;
+    volatile uint64_t powerStateDesired = 0;  // (seq << 1) | (sleeping ? 1 : 0)
+    uint64_t powerStateConsumed = 0;
+    uint64_t pendingSleepSeq = 0;
+    volatile uint64_t sleepSettledSeq = 0;
+
+    uint64_t publishPowerEvent(bool sleeping) {
+        uint64_t cur = __atomic_load_n(&powerStateDesired, __ATOMIC_RELAXED);
+        uint64_t next;
+        do {
+            const uint64_t nextSeq = (cur >> 1) + 1u;
+            next = (nextSeq << 1) | (sleeping ? 1ull : 0ull);
+        } while (!__atomic_compare_exchange_n(&powerStateDesired, &cur, next, false,
+                                              __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        return next >> 1;
+    }
+
+    void markSleepSettledIfReady() {
+        if (!pendingSleepSeq) return;
+        const bool fccGaveUp = bm.fcc_wanted != 0u && bm.fcc_wanted != bm.fcc_acked &&
+            bm.fcc_in_flight == 0u && bm.fcc_tries >= 3;
+        const bool fccDone = bm.fcc_wanted == 0u || bm.fcc_wanted == bm.fcc_acked || fccGaveUp;
+        const bool thermalHeldForFcc = bm.thermal_wanted >= 0 && bm.thermal_wanted != bm.thermal_acked &&
+            ((bm.thermal_acked >= 0 && bm.thermal_wanted < bm.thermal_acked) ||
+             (bm.thermal_acked < 0 && bm.thermal_wanted == 0)) &&
+            bm.fcc_wanted != 0u && bm.fcc_wanted != bm.fcc_acked &&
+            (bm.fcc_acked == 0u || bm.fcc_wanted < bm.fcc_acked) && fccGaveUp;
+        const bool thermalDone = bm.thermal_wanted < 0 || bm.thermal_wanted == bm.thermal_acked ||
+            (bm.thermal_in_flight < 0 && bm.thermal_tries >= 3) || thermalHeldForFcc;
+        if (!systemSleeping || !wasUp || !chargeThermalEnabled || lastExternal != 1 || (fccDone && thermalDone)) {
+            __atomic_store_n(&sleepSettledSeq, pendingSleepSeq, __ATOMIC_RELEASE);
+            pendingSleepSeq = 0;
+        }
+    }
 
     static IOReturn sleepWake(void *target, void *, natural_t message, IOService *, void *, vm_size_t) {
         ShengBattery *self = static_cast<ShengBattery *>(target);
         if (!self || !self->inbox) return kIOReturnSuccess;
         if (message == kIOMessageSystemWillSleep) {
-            __atomic_store_n(&self->sleepPending, 1u, __ATOMIC_RELEASE);
+            const uint64_t seq = self->publishPowerEvent(true);
             self->inbox->interruptOccurred(nullptr, nullptr, 0);
-        } else if (message == kIOMessageSystemHasPoweredOn) {
-            __atomic_store_n(&self->wakePending, 1u, __ATOMIC_RELEASE);
+            for (unsigned i = 0; i < 40u; ++i) {
+                if (__atomic_load_n(&self->sleepSettledSeq, __ATOMIC_ACQUIRE) >= seq) break;
+                const uint64_t cur = __atomic_load_n(&self->powerStateDesired, __ATOMIC_ACQUIRE);
+                if ((cur >> 1) != seq || (cur & 1ull) == 0) break;
+                IOSleep(5);
+            }
+        } else if (message == kIOMessageSystemHasPoweredOn || message == kIOMessageSystemWillNotSleep) {
+            self->publishPowerEvent(false);
             self->inbox->interruptOccurred(nullptr, nullptr, 0);
         }
         return kIOReturnSuccess;
@@ -496,7 +534,7 @@ class ShengBattery : public IOPMPowerSource {
         }
     }
 
-    void stepChargeThermal(bool externalConnected) {
+    void stepChargeThermal(bool externalConnected, bool forcePanelOff = false) {
         if (!chargeThermalEnabled || !wasUp) return;
         const uint64_t now = chargeNowMs();
         const uint32_t dtMs = (lastCtMs != 0u && now >= lastCtMs)
@@ -531,7 +569,8 @@ class ShengBattery : public IOPMPowerSource {
                     in.usb_valid = 1u;
                 }
             }
-            const bool panelOff = (&native_legacy_panel_off &&
+            const bool panelOff = forcePanelOff || systemSleeping ||
+                                  (&native_legacy_panel_off &&
                                    __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
             in.panel_off = panelOff ? 1u : 0u;
             in.gpu_busy_pm = (&sheng_gpu_busy_pm != nullptr)
@@ -993,26 +1032,36 @@ class ShengBattery : public IOPMPowerSource {
             }
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        if (__atomic_exchange_n(&self->sleepPending, 0u, __ATOMIC_ACQ_REL)) {
-            self->systemSleeping = true;
-            self->updateChargeThermalTimer(false);
-        }
-        if (__atomic_exchange_n(&self->wakePending, 0u, __ATOMIC_ACQ_REL)) {
-            self->systemSleeping = false;
-            self->lastCtMs = 0;
-            if (self->wasUp) {
-                if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)
-                    self->auth.due_ms = chargeNowMs();
-                if (sheng_dp_altmode_start && self->panTimer && !self->panAcked) {
-                    self->panAttempts = 0;
-                    self->panTimer->setTimeoutMS(kPanInitialDelayMs);
+        const uint64_t desired = __atomic_load_n(&self->powerStateDesired, __ATOMIC_ACQUIRE);
+        if (desired != self->powerStateConsumed) {
+            self->powerStateConsumed = desired;
+            const bool wantSleep = (desired & 1ull) != 0;
+            const uint64_t desiredSeq = desired >> 1;
+            if (wantSleep) {
+                self->systemSleeping = true;
+                self->updateChargeThermalTimer(false);
+                if (self->wasUp && self->chargeThermalEnabled && self->lastExternal == 1) {
+                    self->stepChargeThermal(true, true);
                 }
-                self->syncChargeLimit();
-                sheng_battmgr_refresh(&self->bm, 1);
-                self->observeCable();
-                self->updateChargeThermalTimer(self->lastExternal == 1);
-                self->pump();
-                self->refresh->setTimeoutMS(self->refreshIntervalMs());
+                self->pendingSleepSeq = desiredSeq;
+            } else {
+                self->systemSleeping = false;
+                self->lastCtMs = 0;
+                self->pendingSleepSeq = 0;
+                if (self->wasUp) {
+                    if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)
+                        self->auth.due_ms = chargeNowMs();
+                    if (sheng_dp_altmode_start && self->panTimer && !self->panAcked) {
+                        self->panAttempts = 0;
+                        self->panTimer->setTimeoutMS(kPanInitialDelayMs);
+                    }
+                    self->syncChargeLimit();
+                    sheng_battmgr_refresh(&self->bm, 1);
+                    self->observeCable();
+                    self->updateChargeThermalTimer(self->lastExternal == 1);
+                    self->pump();
+                    self->refresh->setTimeoutMS(self->refreshIntervalMs());
+                }
             }
         }
 #endif
@@ -1082,16 +1131,26 @@ class ShengBattery : public IOPMPowerSource {
             if (result == BmAnswer || result == BmCycleDone) self->request->cancelTimeout();
             self->handle(result);
         }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        self->markSleepSettledIfReady();
+#endif
     }
     static void requestAction(OSObject *owner, IOTimerEventSource *) {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
         if (!self || !self->wasUp) return;
         if (self->auth.pending) {
-            sheng_charge_auth_timeout(&self->auth, chargeNowMs()); self->handle(BmAnswer); return;
+            sheng_charge_auth_timeout(&self->auth, chargeNowMs()); self->handle(BmAnswer);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            self->markSleepSettledIfReady();
+#endif
+            return;
         }
         const uint32_t before = self->bm.cycles_done;
         sheng_battmgr_timeout(&self->bm);
         self->handle(self->bm.cycles_done != before ? BmCycleDone : BmAnswer);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        self->markSleepSettledIfReady();
+#endif
     }
     static void refreshAction(OSObject *owner, IOTimerEventSource *sender) {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
