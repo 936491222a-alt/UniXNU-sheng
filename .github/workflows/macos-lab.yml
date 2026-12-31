@@ -346,6 +346,30 @@ jobs:
           subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
           PY
 
+      - name: Build ShengTabletUI
+        env:
+          UNIXNU_PAGE_SIZE: ${{ inputs.page_size == '4k' && '4096' || '16384' }}
+        run: |
+          rm -rf artifacts/ShengTabletUI tablet-ui-out
+          python3 device/scripts/build-tablet-ui.py tablet-ui-out
+          test -x "tablet-ui-out/ShengTabletUI.app/Contents/MacOS/ShengTabletUI"
+          test -x "tablet-ui-out/bin/sheng-hid-probe"
+          mkdir -p artifacts/ShengTabletUI
+          ditto tablet-ui-out/ShengTabletUI.app artifacts/ShengTabletUI/ShengTabletUI.app
+          ditto tablet-ui-out/bin artifacts/ShengTabletUI/bin
+          for f in README.md SHA256SUMS; do
+            test -s "tablet-ui-out/$f"
+            cp -p "tablet-ui-out/$f" artifacts/ShengTabletUI/
+          done
+          for f in install.sh uninstall.sh org.unixnu.sheng-tablet-ui.plist; do
+            test -s "device/tools/tablet-ui/packaging/$f"
+            cp -p "device/tools/tablet-ui/packaging/$f" artifacts/ShengTabletUI/
+          done
+          chmod 755 artifacts/ShengTabletUI/install.sh artifacts/ShengTabletUI/uninstall.sh artifacts/ShengTabletUI/ShengTabletUI.app/Contents/MacOS/ShengTabletUI artifacts/ShengTabletUI/bin/sheng-hid-probe
+          tar -C artifacts -czf artifacts/ShengTabletUI.tar.gz ShengTabletUI
+          test -s artifacts/ShengTabletUI.tar.gz
+          tar -tzf artifacts/ShengTabletUI.tar.gz | grep -q '^ShengTabletUI/ShengTabletUI\.app/Contents/MacOS/ShengTabletUI$'
+
       - name: Stage device artifacts
         env:
           BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
