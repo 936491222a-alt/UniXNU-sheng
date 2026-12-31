@@ -84,6 +84,7 @@ bool native_dpu_ubwc_companion_matches_layout(uint64_t anchor, const void *comp,
 
 typedef void (*ShengExtVblankCb)(uint64_t absTime, uint64_t contTime, void *ctx);
 void sheng_ext_vblank_register(ShengExtVblankCb cb, void *ctx) __attribute__((weak_import));
+void sheng_ext_vblank_unregister(void *ownerCtx) __attribute__((weak_import));
 void sheng_ext_vblank_enable(bool on) __attribute__((weak_import));
 bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
@@ -544,31 +545,81 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         }
     }
 
-    struct PinnedHwReaper {
+    struct PinnedHwReaperState {
+        IOLock *volatile lock;
+        bool workerRunning;
+        bool armed;
         DirectSlot directSlots[kExtDirectSlots];
         IOBufferMemoryDescriptor *scratchBuf;
         uint32_t scratchIova;
         IOService *ownerToken;
     };
 
-    static void pinnedHwReaperThread(void *arg, wait_result_t) {
-        auto *reaper = static_cast<PinnedHwReaper *>(arg);
-        if (reaper) {
+    static PinnedHwReaperState sPinnedReaper;
+
+    static bool ensurePinnedHwReaperReady() {
+        PinnedHwReaperState &r = sPinnedReaper;
+        IOLock *lock = __atomic_load_n(&r.lock, __ATOMIC_ACQUIRE);
+        if (!lock) {
+            IOLock *cand = IOLockAlloc();
+            if (!cand) return false;
+            IOLock *expected = nullptr;
+            if (!__atomic_compare_exchange_n(&r.lock, &expected, cand, false,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                IOLockFree(cand);
+                lock = expected;
+            } else {
+                lock = cand;
+            }
+        }
+        IOLockLock(lock);
+        if (!r.workerRunning) {
+            thread_t th = nullptr;
+            if (kernel_thread_start(&ShengExternalDisplay::pinnedHwReaperThread, nullptr, &th) != KERN_SUCCESS) {
+                IOLockUnlock(lock);
+                return false;
+            }
+            if (th) thread_deallocate(th);
+            r.workerRunning = true;
+        }
+        IOLockUnlock(lock);
+        return true;
+    }
+
+    static void pinnedHwReaperThread(void *, wait_result_t) {
+        PinnedHwReaperState &r = sPinnedReaper;
+        IOLock *lock = __atomic_load_n(&r.lock, __ATOMIC_ACQUIRE);
+        for (;;) {
+            IOLockLock(lock);
+            while (!r.armed) {
+                IOLockSleep(lock, &r.armed, THREAD_UNINT);
+            }
+            DirectSlot slots[kExtDirectSlots];
+            for (unsigned k = 0; k < kExtDirectSlots; ++k) {
+                slots[k] = r.directSlots[k];
+                r.directSlots[k] = {};
+            }
+            IOBufferMemoryDescriptor *sbuf = r.scratchBuf;
+            const uint32_t siova = r.scratchIova;
+            IOService *owner = r.ownerToken;
+            r.scratchBuf = nullptr;
+            r.scratchIova = 0;
+            r.ownerToken = nullptr;
+            r.armed = false;
+            IOLockUnlock(lock);
+
             for (;;) {
                 if (sheng_dp_dpu_stop() && !sheng_dp_dpu_is_active()) break;
                 IOSleep(50);
             }
-            releaseDirectSlotArray(reaper->directSlots);
-            if (reaper->scratchIova && &native_ufs_dpu_map) {
+            releaseDirectSlotArray(slots);
+            if (siova && &native_ufs_dpu_map) {
                 native_ufs_dpu_map(kExtScratchSlot, nullptr, 0);
-                reaper->scratchIova = 0;
             }
-            OSSafeReleaseNULL(reaper->scratchBuf);
-            if (&sheng_ext_display_on_stop) sheng_ext_display_on_stop(reaper->ownerToken, false);
+            OSSafeReleaseNULL(sbuf);
+            if (&sheng_ext_display_on_stop) sheng_ext_display_on_stop(owner, false);
             IOLog("sheng ext: deferred pinned hw reaper completed\n");
-            IOFreeData(reaper, sizeof(PinnedHwReaper));
         }
-        thread_terminate(current_thread());
     }
 
     void releaseDirectSlots() {
@@ -1559,7 +1610,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 public:
     void free() override {
         __atomic_store_n(&stopping_, true, __ATOMIC_RELEASE);
-        if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
+        if (&sheng_ext_vblank_unregister) sheng_ext_vblank_unregister(this);
         sheng_dp_clear_hotplug_cb(this);
         if (__atomic_load_n(&hwOwned_, __ATOMIC_ACQUIRE)) {
             bool dpuStopped = !pendingDpuStop && !sheng_dp_dpu_is_active();
@@ -1577,31 +1628,22 @@ public:
                 __atomic_store_n(&hwOwned_, false, __ATOMIC_RELEASE);
                 if (&sheng_ext_display_on_stop) sheng_ext_display_on_stop(this, false);
             } else {
-                // Hardware still owns DMA4/5 fetch addresses; hand off retained backing & pin
-                // ownership to an async reaper thread that retries until DPU stops, then unmaps,
-                // releases backing, and clears the owner pin cleanly.
-                auto *reaper = static_cast<PinnedHwReaper *>(IOMallocData(sizeof(PinnedHwReaper)));
-                bool handoffOk = false;
-                if (reaper) {
-                    bzero(reaper, sizeof(PinnedHwReaper));
+                // Hardware still owns DMA4/5 fetch addresses; infallibly hand off retained
+                // backing & pin ownership to the pre-started persistent reaper worker.
+                PinnedHwReaperState &r = sPinnedReaper;
+                IOLock *lock = __atomic_load_n(&r.lock, __ATOMIC_ACQUIRE);
+                if (lock) {
+                    IOLockLock(lock);
                     for (unsigned k = 0; k < kExtDirectSlots; ++k) {
-                        reaper->directSlots[k] = directSlots[k];
+                        r.directSlots[k] = directSlots[k];
                     }
-                    reaper->scratchBuf = scratchBuf;
-                    reaper->scratchIova = scratchIova;
-                    reaper->ownerToken = this;
-                    thread_t th = nullptr;
-                    if (kernel_thread_start(&ShengExternalDisplay::pinnedHwReaperThread, reaper, &th) == KERN_SUCCESS) {
-                        if (th) thread_deallocate(th);
-                        handoffOk = true;
-                    } else {
-                        IOFreeData(reaper, sizeof(PinnedHwReaper));
-                    }
-                }
-                if (handoffOk) {
-                    IOLog("sheng ext: free with dpu stop pending (handed off to async reaper)\n");
-                } else {
-                    IOLog("sheng ext: free with dpu stop pending (reaper alloc/start failed; retaining pinned backing)\n");
+                    r.scratchBuf = scratchBuf;
+                    r.scratchIova = scratchIova;
+                    r.ownerToken = this;
+                    r.armed = true;
+                    IOLockWakeup(lock, &r.armed, false);
+                    IOLockUnlock(lock);
+                    IOLog("sheng ext: free with dpu stop pending (handed off to pre-started reaper)\n");
                 }
                 scratchIova = 0;
                 scratchBuf = nullptr;
@@ -1657,7 +1699,6 @@ public:
 
     bool stopHardwareLocked() {
         if (!__atomic_load_n(&hwOwned_, __ATOMIC_ACQUIRE)) return true;
-        if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
         sheng_dp_clear_hotplug_cb(this);
         bool stopped = false;
         for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
@@ -1703,9 +1744,10 @@ public:
                 }
                 return kIOReturnSuccess;
             }, this);
-            // Phase 2 (outside gate): mask and drain any in-flight VBlank ISR without
-            // holding the workloop gate (prevents ISR/gate lock-order inversion).
-            if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
+            // Phase 2 (outside gate): mask and drain any in-flight VBlank ISR for this
+            // instance only without holding the workloop gate (prevents ISR/gate lock-order
+            // inversion and avoids clobbering a newer instance's VBlank registration).
+            if (&sheng_ext_vblank_unregister) sheng_ext_vblank_unregister(this);
             // Phase 3 (on gate): safely tear down all timers and stop DPU hardware.
             loop->runAction([](OSObject *owner, void *a0, void *a1, void *, void *) -> IOReturn {
                 auto *self = static_cast<ShengExternalDisplay *>(owner);
@@ -1726,7 +1768,7 @@ public:
                 __atomic_store_n(&native_external_display_active, 0u, __ATOMIC_RELEASE);
                 publishExtConnStat(0u);
             }
-            if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
+            if (&sheng_ext_vblank_unregister) sheng_ext_vblank_unregister(this);
             removeAllTimersLocked(nullptr);
             stopped = stopHardwareLocked();
         }
@@ -1803,8 +1845,12 @@ public:
         __atomic_store_n(&regState_, kRegDeferred, __ATOMIC_RELEASE);
         __atomic_store_n(&hwOwned_, false, __ATOMIC_RELEASE);
 
-        // Allocate fallible buffers BEFORE IOMobileFramebufferLegacy::start() so a failed
-        // start never publishes a service even under dp-always-reg=1.
+        // Allocate fallible buffers and pre-start the persistent pinned-HW reaper BEFORE
+        // IOMobileFramebufferLegacy::start() so failed init never publishes a service or
+        // acquires hwOwned_ without an infallible teardown handoff target.
+        if (!ensurePinnedHwReaperReady()) {
+            return false;
+        }
         pageList = static_cast<uint64_t *>(IOMallocData(kExtMaxPages * sizeof(uint64_t)));
         if (!pageList) {
             return false;
@@ -2268,6 +2314,7 @@ public:
 };
 
 OSDefineMetaClassAndStructors(ShengExternalDisplay, IOMobileFramebufferLegacy)
+ShengExternalDisplay::PinnedHwReaperState ShengExternalDisplay::sPinnedReaper;
 
 extern "C" {
 IOService *sheng_external_display_allocate(void) {
