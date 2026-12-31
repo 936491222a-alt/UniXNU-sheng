@@ -34,6 +34,7 @@ extern "C" int armcpu_spi_share(uint32_t,void(*)(void *),void *);
 extern "C" int armcpu_spi_mask(uint32_t,bool);
 extern "C" volatile int native_gpu_addon_stage;
 extern "C" volatile uint32_t native_wifi_stats[29];
+extern "C" volatile uint32_t native_wifi_mhi[16] __attribute__((weak_import));
 extern "C" {
 volatile uint64_t native_bluetooth_stats[32];
 uint8_t native_bluetooth_boot_rx[512];
@@ -84,6 +85,7 @@ struct Bluetooth {
     uint8_t address[6];
     bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback;
     bool sleep_quiesced,sleep_quiesce_ok,sleep_gated_by_us,rx_wake_byte_pending;
+    bool coex_pushed_valid,coex_pushed_active;
     uint8_t loop_rx[16];unsigned loop_length;
 } bt;
 constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;
@@ -418,6 +420,7 @@ int powerOn() {
         native_bluetooth_boot_state[1]=__atomic_load_n(&native_bluetooth_boot_rx_length,__ATOMIC_ACQUIRE);
     }
     e=qbt_boot(bt.core,3200000,bt.address);bt.initializing=false;
+    bt.coex_pushed_valid=false;bt.coex_pushed_active=false;
     if(bt.log>=2) {
         static const uint32_t regs[]={0x40,0x610,0x640,0xc40,0xd40,0x800,0xd54};
         native_bluetooth_boot_state[2]=linePins();
@@ -440,7 +443,8 @@ int powerOff() {
     irqMask(nullptr,true);disarmRxWake();pin(kBtEnable,kBtEnableCfg,0);IOSleep(100);
     int retired=bt.clocked?stopEngine():0;if(!e)e=retired;
     if(!retired)bt.gated=serialClock(false);
-    bt.powered=false;bt.rx_wake_byte_pending=false;__atomic_store_n(&bt.rx_wake,0u,__ATOMIC_RELEASE);
+    bt.powered=false;bt.rx_wake_byte_pending=false;bt.coex_pushed_valid=false;bt.coex_pushed_active=false;
+    __atomic_store_n(&bt.rx_wake,0u,__ATOMIC_RELEASE);
     int released=sheng_wcn_power_put(SHENG_WCN_BLUETOOTH);if(!e)e=-released;
     return e;
 }
@@ -474,8 +478,8 @@ void sleepQuiesceOnWorker() {
                     int qe = (bt.geni.state == QBT_GENI_RUN) ? quiesce() : 0;
                     if (qe != 0) qe = stopEngine();
                     irqMask(nullptr, true);
-                    uwr(nullptr, 0x2ac, 0x80000001u);
                     if (bt.clocked) {
+                        uwr(nullptr, 0x2ac, 0x80000001u);
                         if (serialClock(false)) bt.gated = true;
                         else quiescedOk = false;
                     }
@@ -504,9 +508,20 @@ void sleepResumeOnWorker() {
             return;
         }
         int re = 0;
-        if (bt.gated) re = clockVote(nullptr, true);
-        else if (bt.geni.state == QBT_GENI_STOPPED) re = qbt_geni_resume(&bt.geni);
-        else if (bt.geni.state == QBT_GENI_OFF) re = prepareEngine() ? -EIO : qbt_geni_start(&bt.geni);
+        if (bt.gated) {
+            if (!serialClock(true)) re = -EIO;
+            else {disarmRxWake(); IODelay(10); bt.gated = false;}
+        }
+        if (re == 0) {
+            if (bt.geni.state == QBT_GENI_STOPPED) {
+                re = qbt_geni_resume(&bt.geni);
+            } else if (bt.geni.state == QBT_GENI_OFF) {
+                /* stopEngine() retired GENI during fallback quiesce: re-prepare and restore live baud. */
+                const uint32_t savedBaud = bt.baud ? bt.baud : 3200000u;
+                re = prepareEngine();
+                if (re == 0) re = (savedBaud != bt.baud) ? setRate(nullptr, savedBaud) : qbt_geni_start(&bt.geni);
+            }
+        }
         if (re == 0) irqMask(nullptr, false);
         else if (bt.core) qbt_fail(bt.core, re);
     }
@@ -517,9 +532,12 @@ IOReturn btSleepWake(void *, void *, natural_t message, IOService *, void *, vm_
 #endif
 void sampleWifiCoex(uint32_t *out_state, uint32_t *out_freq) {
     *out_state = 0; *out_freq = 0;
-    if (!nw_wifi_status_get) return;
-    /* Guard against calling into Ath12kWifi before its boundary_lock is initialized (e.g. wifi=0 or early boot). */
+    if (!nw_wifi_status_get || !&native_wifi_mhi) return;
+    /* Guard against calling into Ath12kWifi before nw_wifi_start() sets lx_plat and initializes
+     * boundary_lock (native_wifi_stats[0] == 17 fires before endpointProbe/nw_wifi_start;
+     * native_wifi_mhi[0] == 21 is published strictly after nw_wifi_start() returns 0). */
     if ((int32_t)__atomic_load_n(&native_wifi_stats[0], __ATOMIC_ACQUIRE) < 17) return;
+    if (__atomic_load_n(&native_wifi_mhi[0], __ATOMIC_ACQUIRE) != 21u) return;
     struct nw_wifi_status st{};
     nw_wifi_status_get(&st);
     *out_state = st.state;
@@ -527,7 +545,8 @@ void sampleWifiCoex(uint32_t *out_state, uint32_t *out_freq) {
 }
 void publishCoexDiag(bool updateQbtCounters, const struct qbt_stats *stats = nullptr) {
     uint32_t seq = __atomic_load_n(&bt.coex_snap_seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&bt.coex_snap_seq, seq + 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&bt.coex_snap_seq, seq + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&bt.coex_snap_mode, bt.coex.mode, __ATOMIC_RELAXED);
     __atomic_store_n(&bt.coex_snap_active, bt.coex.active, __ATOMIC_RELAXED);
     __atomic_store_n(&bt.coex_snap_awdl, bt.coex.awdl_active, __ATOMIC_RELAXED);
@@ -555,7 +574,12 @@ void syncWifiCoex(bool forcePush = false) {
                                         wstate, wfreq, nowNs(nullptr), &changed);
     publishCoexDiag(false);
     if (__atomic_load_n(&bt.sleep_requested, __ATOMIC_ACQUIRE)) return;
-    if (bt.core && bt.powered && (changed || forcePush)) qbt_set_wifi_coex(bt.core, active != 0);
+    const bool wantActive = active != 0;
+    if (bt.core && bt.powered && (changed || forcePush || !bt.coex_pushed_valid || bt.coex_pushed_active != wantActive)) {
+        qbt_set_wifi_coex(bt.core, wantActive);
+        bt.coex_pushed_valid = true;
+        bt.coex_pushed_active = wantActive;
+    }
 }
 void syncLeMinInterval(bool forcePush = false) {
 #ifdef QBT_LE_CONN_PARAM_API
@@ -751,6 +775,7 @@ extern "C" int sheng_bt_le_min_interval_ctl(int set, int value) {
 extern "C" size_t sheng_bt_coex_diag(char *out, size_t capacity) {
     if (!__atomic_load_n(&bt.coex_ready, __ATOMIC_ACQUIRE)) return 0;
     ShengBtCoexDiagSnapshot snap{};
+    bool consistent = false;
     for (unsigned attempt = 0; attempt < 8u; ++attempt) {
         const uint32_t s1 = __atomic_load_n(&bt.coex_snap_seq, __ATOMIC_ACQUIRE);
         if (s1 & 1u) continue;
@@ -765,9 +790,11 @@ extern "C" size_t sheng_bt_coex_diag(char *out, size_t capacity) {
         snap.coex_clamps = __atomic_load_n(&bt.coex_snap_clamps, __ATOMIC_RELAXED);
         snap.coex_restores = __atomic_load_n(&bt.coex_snap_restores, __ATOMIC_RELAXED);
         snap.le_conn_param_clamps = __atomic_load_n(&bt.coex_snap_le_clamps, __ATOMIC_RELAXED);
-        const uint32_t s2 = __atomic_load_n(&bt.coex_snap_seq, __ATOMIC_ACQUIRE);
-        if (s1 == s2) break;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const uint32_t s2 = __atomic_load_n(&bt.coex_snap_seq, __ATOMIC_RELAXED);
+        if (s1 == s2) { consistent = true; break; }
     }
+    if (!consistent) return 0;
     return sheng_bt_coex_diag_text(&snap, out, capacity);
 }
 struct proc;
