@@ -128,8 +128,13 @@ class TestUsbXhciIsoAbi(unittest.TestCase):
     def test_build_script_strict_guards_and_source_tracking(self) -> None:
         src = (ROOT / 'scripts/build-gop-legacy-display-27.py').read_text(encoding='utf-8')
         self.assertIn("xhci_has_iso_filter = xhci_has_intr_hooks and ('isochronousFilterInterrupt' in xhci_method_names)", src)
+        self.assertIn("if BUILD == '26C5035r':", src)
+        self.assertIn("require(xhci_has_iso_filter, '26C5035r AppleUSBXHCI fixture must name isochronousFilterInterrupt')", src)
         self.assertIn("iso_flt_m['returns'] == 'bool' and iso_flt_m['parameters'] == 'IOFilterInterruptEventSource *'", src)
         self.assertIn("discriminator('_ZN12AppleUSBXHCI26isochronousFilterInterruptEP28IOFilterInterruptEventSource')", src)
+        self.assertIn("iso_flt_sym = '__ZN12AppleUSBXHCI26isochronousFilterInterruptEP28IOFilterInterruptEventSource'", src)
+        self.assertIn("require(any(n == iso_flt_sym and k == 1 for n, _, k in usb_found)", src)
+        self.assertIn("require(xhci_bindings.get(iso_flt_sym) == xhci_slots[iso_flt_slot][0] + slide", src)
         self.assertIn('class IOFilterInterruptEventSource;', src)
         self.assertIn('#define QCOM_DWC3_HAS_XHCI_ISO_FILTER 1', src)
         self.assertIn("USB / 'QcomDwc3XhciHelpers.h'", src)

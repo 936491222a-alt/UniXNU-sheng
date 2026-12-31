@@ -821,6 +821,8 @@ xhci_names = ({int(k): v for k, v in xhci_abi['macros'].items()} if 'macros' in 
 xhci_method_names = {m['name'] for m in xhci_methods.values()}
 xhci_has_intr_hooks = {'isochronousInterrupt', 'ioInterrupt', 'ringDoorbell'} <= xhci_method_names
 xhci_has_iso_filter = xhci_has_intr_hooks and ('isochronousFilterInterrupt' in xhci_method_names)
+if BUILD == '26C5035r':
+    require(xhci_has_iso_filter, '26C5035r AppleUSBXHCI fixture must name isochronousFilterInterrupt')
 if xhci_has_iso_filter:
     iso_flt_slots = [s for s, m in xhci_methods.items() if m['name'] == 'isochronousFilterInterrupt']
     require(len(iso_flt_slots) == 1, 'AppleUSBXHCI::isochronousFilterInterrupt must appear in exactly one slot')
@@ -922,6 +924,12 @@ for name in sorted({n for n, _, k in usb_found if k == 1 and '12AppleUSBXHCI' in
     slot = xhci_slot_by_diversity.get(discriminator(name[1:]))
     require(slot is not None, f'{name}: an original concrete AppleUSBXHCI slot')
     xhci_bindings[name] = xhci_slots[slot][0] + slide
+if xhci_has_iso_filter:
+    iso_flt_sym = '__ZN12AppleUSBXHCI26isochronousFilterInterruptEP28IOFilterInterruptEventSource'
+    require(any(n == iso_flt_sym and k == 1 for n, _, k in usb_found),
+            f'{iso_flt_sym}: QcomDwc3.o must directly reference AppleUSBXHCI::isochronousFilterInterrupt')
+    require(xhci_bindings.get(iso_flt_sym) == xhci_slots[iso_flt_slot][0] + slide,
+            f'{iso_flt_sym}: bound target {xhci_bindings.get(iso_flt_sym)} != slot {iso_flt_slot}')
 usb_bindings.update(xhci_bindings)
 USB_DATA = {'__ZN12AppleUSBXDCI10gMetaClassE', '__ZTV12AppleUSBXDCI', '__ZN12AppleUSBXHCI10gMetaClassE', '__ZTV12AppleUSBXHCI'}
 usb_text, usb_addresses = '.text\n.p2align 2\n', ''
