@@ -1380,7 +1380,7 @@ result = "Pinned drivers/QcomDwc3 to 9ebf88ef637db8bdc2a93d60ae3eabbf83869ce8 (m
 [[area.evidence]]
 kind = "source"
 reference = "scripts/usb-xhci-26C5035r.json"
-result = "The macOS 27.3 AppleUSBXHCI layout names isochronousInterrupt, ioInterrupt, ringDoorbell and the 32-bit register accessors (slots 391, 393, 398, 418, 420). The names were added after the file was generated; add them again when it is regenerated. The build defines QCOM_DWC3_HAS_XHCI_INTR_HOOKS only when the first three are present, so layouts without them are unchanged."
+result = "The macOS 27.3 AppleUSBXHCI layout names isochronousFilterInterrupt, isochronousInterrupt, ioInterrupt, ringDoorbell and the 32-bit register accessors (slots 390, 391, 393, 398, 418, 420). The names were added after the file was generated; add them again when it is regenerated. The build defines QCOM_DWC3_HAS_XHCI_INTR_HOOKS when isochronousInterrupt/ioInterrupt/ringDoorbell are present, and QCOM_DWC3_HAS_XHCI_ISO_FILTER when isochronousFilterInterrupt is also present, so layouts without them are unchanged."
 
 [[area.evidence]]
 kind = "host"
