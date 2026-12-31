@@ -226,6 +226,16 @@ class TestUsbXhciIsoAbi(unittest.TestCase):
                 raw_ok, symbols_ok, bad_entries, bindings_ok,
             )
 
+        # 8b. Non-zero addend (+8 / -8) on slot 390 authenticated vtable pointer.
+        for bad_addend in (8, 0xfffffff8):
+            bad_addend_entries = list(entries_ok)
+            bad_addend_entries[390] = (sym, signed_vtable_word(EXPECTED_26C5035R_XHCI['iso_filter_div']) | bad_addend)
+            with self.assertRaisesRegex(ValueError, 'addend'):
+                verify_xhci_iso_filter_object(
+                    '26C5035r', self.abi26, self.kc26, self.slide26, self.pure26,
+                    raw_ok, symbols_ok, bad_addend_entries, bindings_ok,
+                )
+
         # 9. Wrong bound address in xhci_bindings.
         with self.assertRaisesRegex(ValueError, 'bound target'):
             verify_xhci_iso_filter_object(

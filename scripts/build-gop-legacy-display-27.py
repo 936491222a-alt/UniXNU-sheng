@@ -852,8 +852,9 @@ xhci_vt = '__ZTV12QcomDwc3Xhci'
 xhci_entries = object_vtable(usb_raw, usb_found, xhci_vt, len(xhci_slots))
 require(all(xhci_entries), f'{xhci_vt}: at least the {len(xhci_slots)} AppleUSBXHCI entries')
 for i, (name, word) in enumerate(xhci_entries):
-    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == xhci_slots[i][1],
-            f'{xhci_vt} slot {i} ({name}) signed with the original diversity {xhci_slots[i][1]:#x}')
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == xhci_slots[i][1]
+            and (word & 0xffffffff) == 0,
+            f'{xhci_vt} slot {i} ({name}) signed with the original diversity {xhci_slots[i][1]:#x} and zero addend')
     if '12AppleUSBXHCI' in name:
         require(xhci_bindings.setdefault(name, xhci_slots[i][0] + slide) == xhci_slots[i][0] + slide, f'{name}: one original address')
     elif not name.startswith(('__ZN12QcomDwc3Xhci', '__ZNK12QcomDwc3Xhci')):
