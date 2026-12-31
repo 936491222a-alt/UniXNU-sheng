@@ -138,6 +138,7 @@ class TestUsbXhciIsoAbi(unittest.TestCase):
         self.assertEqual(info26['iso_flt_slot'], 390)
         self.assertIn('#define QCOM_DWC3_HAS_XHCI_INTR_HOOKS 1', hdr26)
         self.assertIn('#define QCOM_DWC3_HAS_XHCI_ISO_FILTER 1', hdr26)
+        self.assertIn('void close(IOService *,IOOptionBits options=0) override;', hdr26)
         self.assertIn('virtual bool isochronousFilterInterrupt(IOFilterInterruptEventSource *);', hdr26)
         self.assertEqual(pac_discriminator(EXPECTED_26C5035R_XHCI['iso_filter_sym'][1:]), 0x6a76)
 
