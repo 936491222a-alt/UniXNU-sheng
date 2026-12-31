@@ -821,6 +821,16 @@ xhci_names = ({int(k): v for k, v in xhci_abi['macros'].items()} if 'macros' in 
 xhci_method_names = {m['name'] for m in xhci_methods.values()}
 xhci_has_intr_hooks = {'isochronousInterrupt', 'ioInterrupt', 'ringDoorbell'} <= xhci_method_names
 xhci_has_iso_filter = xhci_has_intr_hooks and ('isochronousFilterInterrupt' in xhci_method_names)
+if xhci_has_iso_filter:
+    iso_flt_slots = [s for s, m in xhci_methods.items() if m['name'] == 'isochronousFilterInterrupt']
+    require(len(iso_flt_slots) == 1, 'AppleUSBXHCI::isochronousFilterInterrupt must appear in exactly one slot')
+    iso_flt_slot = iso_flt_slots[0]
+    iso_flt_m = xhci_methods[iso_flt_slot]
+    require(iso_flt_m['returns'] == 'bool' and iso_flt_m['parameters'] == 'IOFilterInterruptEventSource *',
+            f'AppleUSBXHCI::isochronousFilterInterrupt slot {iso_flt_slot} signature mismatch: {iso_flt_m}')
+    expected_iso_flt_div = discriminator('_ZN12AppleUSBXHCI26isochronousFilterInterruptEP28IOFilterInterruptEventSource')
+    require(xhci_slots[iso_flt_slot][1] == expected_iso_flt_div,
+            f'AppleUSBXHCI::isochronousFilterInterrupt slot {iso_flt_slot} diversity {xhci_slots[iso_flt_slot][1]:#x} != {expected_iso_flt_div:#x}')
 xhci_header = '''// Generated from the reviewed AppleUSBXHCI fixture; opaque private storage only.
 #pragma once
 #include <IOKit/IOService.h>
@@ -1252,7 +1262,7 @@ sources += [DEVICE / 'scripts' / name for name in ('prepare-sheng-stock-audio.py
 sources += [Path(item['path']) for item in stock_report['inputs']]
 if stock_manifest:
     sources += [Path(stock_manifest).resolve()]
-sources += [Path(__file__).resolve(), USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
+sources += [Path(__file__).resolve(), USB / 'QcomDwc3.cpp', USB / 'QcomDwc3XhciHelpers.h', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
 
 
 def source_name(path):
