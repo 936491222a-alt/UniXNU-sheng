@@ -905,6 +905,55 @@ static const char d_wifi_sleep_off[] BDE_DC = "Wi-Fi across platform sleep (0=ke
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_sleep_off, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_wifi_sleep_off, "I", d_wifi_sleep_off);
 
+// Runtime Bluetooth 2.4 GHz Wi-Fi/AWDL coexistence policy (-1=auto, 0=off, 1=on), BLE HID min-interval
+// floor (0=off, 6..3200 slots of 1.25 ms, default 12=15 ms), and read-only telemetry.
+extern int sheng_bt_coex_ctl(int set, int value) __attribute__((weak_import));
+extern int sheng_bt_le_min_interval_ctl(int set, int value) __attribute__((weak_import));
+extern size_t sheng_bt_coex_diag(char *out, size_t capacity) __attribute__((weak_import));
+static int unixnu_bt_coex SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_bt_coex_ctl) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_bt_coex_ctl(0, 0);
+  if (value < -1) return ENOENT;
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  return sheng_bt_coex_ctl(1, value) < -1 ? EINVAL : 0;
+}
+static const char d_bt_coex[] BDE_DC = "Bluetooth 2.4 GHz Wi-Fi/AWDL LE scan coexistence mode (-1=auto, 0=off, 1=on)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_bt_coex, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_bt_coex, "I", d_bt_coex);
+
+static int unixnu_bt_le_min_interval SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_bt_le_min_interval_ctl) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_bt_le_min_interval_ctl(0, 0);
+  if (value == -100) return ENOTSUP;
+  if (value < 0) return ENOENT;
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  const int rc = sheng_bt_le_min_interval_ctl(1, value);
+  return rc == -100 ? ENOTSUP : rc < 0 ? EINVAL : 0;
+}
+static const char d_bt_le_min_ivl[] BDE_DC = "Bluetooth BLE remote conn-param min interval floor (0=off, 6..3200 slots)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_bt_le_min_interval, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_bt_le_min_interval, "I", d_bt_le_min_ivl);
+
+static int unixnu_bt_coex_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_bt_coex_diag) return ENOTSUP;
+  char text[256];
+  const size_t length = sheng_bt_coex_diag(text, sizeof text);
+  if (!length) return ENOENT;
+  return SYSCTL_OUT(req, text, length + 1);
+}
+static const char d_bt_coex_diag[] BDE_DC = "Bluetooth 2.4 GHz Wi-Fi/AWDL coexistence and BLE HID conn-param telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_bt_coex_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_bt_coex_diag, "A", d_bt_coex_diag);
+
 static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (!&sheng_charge_limit_pct) return ENOTSUP;
