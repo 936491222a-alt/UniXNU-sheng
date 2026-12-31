@@ -32,6 +32,7 @@ final class OPDQuickTypeEngine {
 
     func clear() {
         debounceWork?.cancel()
+        requestSeq &+= 1
         currentPartialWord = ""
         if !candidates.isEmpty {
             candidates = []

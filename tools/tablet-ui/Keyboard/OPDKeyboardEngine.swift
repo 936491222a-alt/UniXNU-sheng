@@ -229,7 +229,13 @@ public final class OPDKeyStrokeStateMachine {
     /// Chinese / Terminal / Password guards (prevent double-space period & auto-cap corruption!)
     public var isChineseActive: Bool = false
     public var isTerminalOrCode: Bool = false
-    public var isPasswordField: Bool = false
+    public var isPasswordField: Bool = false {
+        didSet {
+            if oldValue != isPasswordField || isPasswordField {
+                clearContext()
+            }
+        }
+    }
 
     private var lastSpaceCommitTime: Double = -10.0
     private var lastCommittedWasWordChar: Bool = false
@@ -254,6 +260,10 @@ public final class OPDKeyStrokeStateMachine {
     }
 
     public func setExternalContext(_ text: String) {
+        if isPasswordField {
+            clearContext()
+            return
+        }
         typedBuffer = String(text.suffix(64))
         if let last = typedBuffer.last {
             lastCommittedWasWordChar = last.isLetter || last.isNumber
@@ -263,6 +273,10 @@ public final class OPDKeyStrokeStateMachine {
     }
 
     public func replaceTrailingContext(deleteCount: Int, replacement: String) {
+        if isPasswordField {
+            clearContext()
+            return
+        }
         let n = min(max(0, deleteCount), typedBuffer.count)
         if n > 0 {
             typedBuffer.removeLast(n)
@@ -495,7 +509,9 @@ public final class OPDKeyStrokeStateMachine {
                     actions.append(.requestAutoCapitalize(true))
                 }
             } else {
-                typedBuffer.append(" ")
+                if !isPasswordField {
+                    typedBuffer.append(" ")
+                }
                 lastSpaceCommitTime = timestamp
                 actions.append(.emitSpace)
                 if config.enableAutoReturnToLetters && isOnSymbolsOrNumbersLayer {
@@ -508,7 +524,9 @@ public final class OPDKeyStrokeStateMachine {
         }
 
         if key.isReturn {
-            typedBuffer.append("\n")
+            if !isPasswordField {
+                typedBuffer.append("\n")
+            }
             lastCommittedWasWordChar = false
             lastSpaceCommitTime = -10.0
             actions.append(.emitReturn)
@@ -521,8 +539,12 @@ public final class OPDKeyStrokeStateMachine {
         }
 
         if isFlick, let fc = key.flickChar {
-            typedBuffer.append(fc)
-            lastCommittedWasWordChar = fc.first?.isLetter == true || fc.first?.isNumber == true
+            if !isPasswordField {
+                typedBuffer.append(fc)
+                lastCommittedWasWordChar = fc.first?.isLetter == true || fc.first?.isNumber == true
+            } else {
+                lastCommittedWasWordChar = false
+            }
             lastSpaceCommitTime = -10.0
             actions.append(.emitChar(keyID: key.id, char: fc, isFlick: true, uppercase: false))
             trimBuffer()
@@ -531,8 +553,12 @@ public final class OPDKeyStrokeStateMachine {
 
         let upper = key.isLetter && shiftEngaged && !isChineseActive
         let emitted = upper ? key.primaryChar.uppercased() : key.primaryChar
-        typedBuffer.append(emitted)
-        lastCommittedWasWordChar = key.isLetter || (key.primaryChar.first?.isNumber == true)
+        if !isPasswordField {
+            typedBuffer.append(emitted)
+            lastCommittedWasWordChar = key.isLetter || (key.primaryChar.first?.isNumber == true)
+        } else {
+            lastCommittedWasWordChar = false
+        }
         lastSpaceCommitTime = -10.0
         actions.append(.emitChar(keyID: key.id, char: emitted, isFlick: false, uppercase: upper))
 

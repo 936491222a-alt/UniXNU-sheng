@@ -260,6 +260,9 @@ final class OPDMultiTouchKeyView: NSView {
     var inputContextKind: OPDInputContextKind = .normal {
         didSet {
             if oldValue != inputContextKind {
+                if oldValue == .password || inputContextKind == .password {
+                    stateMachine.clearContext()
+                }
                 syncEngineFlags()
                 rebuildLayout()
             }
@@ -290,11 +293,11 @@ final class OPDMultiTouchKeyView: NSView {
         didSet {
             if oldValue != isChineseActive {
                 syncEngineFlags()
+                stateMachine.clearContext()
                 if isChineseActive {
                     // Never carry an English auto-cap one-shot Shift into Chinese pinyin composing
                     // (otherwise typing 'n' sends Shift+N and bypasses IME composition -> "Nihao").
                     _ = modifierTracker.consumeOneShots()
-                    stateMachine.clearContext()
                     invalidateKeyplaneCache()
                 }
                 rebuildLayout()
@@ -563,6 +566,7 @@ final class OPDMultiTouchKeyView: NSView {
         }
         contacts.removeAll()
         stateMachine.reset()
+        stateMachine.clearContext()
         visualHoldUntil.removeAll()
         visualHoldFrames.removeAll()
         visualHoldCleanupWork?.cancel()
@@ -1432,7 +1436,7 @@ final class OPDMultiTouchKeyView: NSView {
             }
         }
         if contextDirty && !isChineseActive {
-            delegate?.keyboardViewDidUpdateTypedContext(stateMachine.typedBuffer)
+            delegate?.keyboardViewDidUpdateTypedContext(stateMachine.isPasswordField ? "" : stateMachine.typedBuffer)
         }
     }
 
