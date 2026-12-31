@@ -457,6 +457,23 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
     out->write_due = (fcc_changed || lvl_changed) ? 1u : 0u;
 }
 
+/* Decide whether to push thermal_level/fcc_ua to ADSP and update wake_force_push_pending.
+ * Wake force-push requires a valid computed virtual_mc (never pushing unrestricted defaults
+ * when sheng_ct_step() returned early due to missing battery_mc). Disconnect resets still
+ * push via out->write_due. */
+static inline int sheng_ct_should_push(uint8_t external, const ShengCtOutput *out,
+                                       int force_push, uint8_t *wake_force_push_pending)
+{
+    if (!out) return 0;
+    const int have_valid_out = (external != 0u) && (out->virtual_mc != SHENG_CT_TEMP_NONE);
+    const int pending = (wake_force_push_pending && *wake_force_push_pending != 0u) ? 1 : 0;
+    const int must_push = (out->write_due != 0u) || ((force_push != 0 || pending != 0) && have_valid_out);
+    if (must_push && have_valid_out && wake_force_push_pending) {
+        *wake_force_push_pending = 0u;
+    }
+    return must_push;
+}
+
 #ifdef __cplusplus
 }
 #endif

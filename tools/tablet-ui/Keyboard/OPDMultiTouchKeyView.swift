@@ -18,6 +18,8 @@
 //   - 100% native SF Symbols — ZERO Emoji characters
 
 import AppKit
+import Carbon.HIToolbox
+import Darwin
 import QuartzCore
 
 struct OPDKeyCell {
@@ -475,7 +477,22 @@ final class OPDMultiTouchKeyView: NSView {
         addGestureRecognizer(OPDDirectTouchGestureRecognizer(keyView: self))
         let pinch = NSMagnificationGestureRecognizer(target: self, action: #selector(handlePinchGesture(_:)))
         addGestureRecognizer(pinch)
+        stateMachine.liveSecureInputCheck = {
+            IsSecureEventInputEnabled() || geteuid() < 500
+        }
         syncEngineFlags()
+    }
+
+    private func syncLiveSecureInputBeforeCommit(notifyDelegate: Bool) {
+        if IsSecureEventInputEnabled() || geteuid() < 500 {
+            stateMachine.clearContext()
+            if !stateMachine.isPasswordField {
+                stateMachine.isPasswordField = true
+            }
+            if notifyDelegate {
+                delegate?.keyboardViewDidUpdateTypedContext("")
+            }
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
@@ -831,6 +848,9 @@ final class OPDMultiTouchKeyView: NSView {
             syncOverlayLayers()
             return
         }
+
+        // Sync live secure-input/LoginWindow state BEFORE cell lookup, modifiers, or rollover commit
+        syncLiveSecureInputBeforeCommit(notifyDelegate: true)
 
         guard let cell = cellAt(pt) else { return }
         if case .spacer = cell.spec.role { return }
@@ -1294,6 +1314,7 @@ final class OPDMultiTouchKeyView: NSView {
             if !cancelled,
                case .character(_, _, _, _, _, _, _, let variants) = c.spec.role,
                c.variantIndex >= 0 && c.variantIndex < variants.count {
+                syncLiveSecureInputBeforeCommit(notifyDelegate: false)
                 let chosen = variants[c.variantIndex]
                 if let uni = chosen.unicodeText, chosen.usage == 0 {
                     delegate?.keyboardViewDidTypeUnicodeText(uni)
@@ -1301,6 +1322,9 @@ final class OPDMultiTouchKeyView: NSView {
                 } else {
                     enqueueQuickTap(mods: chosen.mods, usage: chosen.usage)
                     stateMachine.replaceTrailingContext(deleteCount: 0, replacement: chosen.display)
+                }
+                if stateMachine.isPasswordField || IsSecureEventInputEnabled() || geteuid() < 500 {
+                    delegate?.keyboardViewDidUpdateTypedContext("")
                 }
             }
             invalidateKeyRect(c.cellFrame)
@@ -1355,6 +1379,7 @@ final class OPDMultiTouchKeyView: NSView {
                 }
 
             case .character, .space, .enter, .backspace:
+                syncLiveSecureInputBeforeCommit(notifyDelegate: false)
                 let actions = stateMachine.handleTouchUp(touchID: c.numericID, point: c.currentPoint, timestamp: now, keys: engineKeyRects)
                 dispatchEngineActions(actions, now: now)
 
@@ -1435,8 +1460,12 @@ final class OPDMultiTouchKeyView: NSView {
                 }
             }
         }
-        if contextDirty && !isChineseActive {
-            delegate?.keyboardViewDidUpdateTypedContext(stateMachine.isPasswordField ? "" : stateMachine.typedBuffer)
+        if contextDirty {
+            if stateMachine.isPasswordField || IsSecureEventInputEnabled() || geteuid() < 500 {
+                delegate?.keyboardViewDidUpdateTypedContext("")
+            } else if !isChineseActive {
+                delegate?.keyboardViewDidUpdateTypedContext(stateMachine.typedBuffer)
+            }
         }
     }
 
