@@ -22,6 +22,14 @@ extern "C" {
 volatile uint32_t sheng_power_mode = SHENG_PM_AUTO;
 volatile uint32_t sheng_pm_settings_mask = SHENG_PM_SETTINGS_DEFAULT;
 volatile uint32_t sheng_charge_limit_pct = SHENG_CHARGE_LIMIT_OFF;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+volatile uint32_t sheng_charge_hyst_target = SHENG_CHARGE_HYST_DEFAULT_TARGET;
+#else
+volatile uint32_t sheng_charge_hyst_target = SHENG_CHARGE_LIMIT_OFF;
+#endif
+volatile uint32_t sheng_charge_hyst_band = SHENG_CHARGE_HYST_DEFAULT_BAND;
+volatile uint32_t sheng_charge_full_once = 0u;
+volatile uint32_t sheng_charge_hyst_legacy_reqs = 0u;
 volatile uint32_t sheng_kb_backlight_level = 0u;
 volatile uint32_t sheng_led_mode = SHENG_LED_MODE_AUTO;
 volatile int32_t sheng_power_policy_stats[4];
