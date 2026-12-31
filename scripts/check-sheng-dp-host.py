@@ -309,7 +309,8 @@ with tempfile.TemporaryDirectory() as tmp:
         extract_brace_block(ext_src, 'inline bool extValidateSurfaceLayout('),
         extract_brace_block(ext_src, 'void releaseDirectSlots()'),
         extract_brace_block(ext_src, 'bool tryStopDpuAndReleaseSlots()'),
-        extract_brace_block(ext_src, 'bool directSlotMatchesUbwc('),
+        extract_brace_block(ext_src, 'bool directSlotMatchesUbwc(').replace(
+            '&native_dpu_query_ubwc_surface', 'native_dpu_query_ubwc_surface'),
         extract_brace_block(ext_src, 'int mapDirectSlot(').replace(
             '&native_dpu_retain_ubwc_companion', 'native_dpu_retain_ubwc_companion').replace(
             '&native_dpu_query_ubwc_surface', 'native_dpu_query_ubwc_surface'),
@@ -569,6 +570,12 @@ int main() {
     native_dpu_retain_ubwc_companion = nullptr;
     assert(h.mapDirectSlot(&surfHuge, &linHuge) == -2);
     assert(linHuge.refs == 1 && linHuge.prepares == 0);
+    // 5c. Both retain and query symbols missing while ubwcReady=true MUST return -2 and reject cached slot match (A05-R)!
+    auto savedQueryFn = native_dpu_query_ubwc_surface;
+    native_dpu_query_ubwc_surface = nullptr;
+    assert(h.mapDirectSlot(&surfHuge, &linHuge) == -2);
+    assert(!h.directSlotMatchesUbwc(h.directSlots[s4k]));
+    native_dpu_query_ubwc_surface = savedQueryFn;
     native_dpu_retain_ubwc_companion = savedRetainFn;
 
     // 6. Failed sheng_dp_dpu_stop() MUST NOT unmap or release direct slots and MUST arm retry timer.
