@@ -379,7 +379,8 @@ static int test_rpmh_vcd_vrm_and_guards(void)
     /* P1-2: Uncommitted vote failure does NOT pollute hw_valid; retry still emits; commit deduplicates */
     QcomPmgrRpmhCmd cmds[8];
     unsigned n = 0u;
-    QcomPmgrClientVote prevWifi = {0};
+    QcomPmgrClientVote prevWifi;
+    memset(&prevWifi, 0, sizeof prevWifi);
     CHECK(qcom_pmgr_snapshot_client_vote(&st, r_ldo15, SHENG_PMGR_CLIENT_WIFI, &prevWifi) == QcomPmgrOk);
     CHECK(prevWifi.active == 0u);
     CHECK(qcom_pmgr_vrm_update(&st, r_ldo15, SHENG_PMGR_CLIENT_WIFI, 1800u, 7u, 1, 0, 0, cmds, 3u, &n) == QcomPmgrOk);
