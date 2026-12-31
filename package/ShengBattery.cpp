@@ -626,7 +626,7 @@ class ShengBattery : public IOPMPowerSource {
 
         ShengCtOutput out = {};
         sheng_ct_step(&chargeThermal, &in, &out);
-        uint8_t wakePending = ctWakeForcePushPending ? 1u : 0u;
+        uint8_t wakePending = (ctWakeForcePushPending || (bm.fcc_derate_guard && bm.fcc_wanted == 0u)) ? 1u : 0u;
         const bool mustPush = sheng_ct_should_push(
             externalConnected ? 1u : 0u, &out, forcePush ? 1 : 0, &wakePending) != 0;
         ctWakeForcePushPending = (wakePending != 0u);
@@ -1177,6 +1177,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->committedVbusEpoch = 0u;
                 self->vbusGuardEpoch++;
                 sheng_battmgr_channel_reset(&self->bm);
+                if (self->bm.fcc_derate_guard) self->ctWakeForcePushPending = true;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
                 self->bm.sdp_limit_ua = self->sdpLimit;
@@ -1239,6 +1240,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->committedVbusEpoch = 0u;
                 self->vbusGuardEpoch++;
                 sheng_battmgr_channel_reset(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
+                if (self->bm.fcc_derate_guard) self->ctWakeForcePushPending = true;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
             }
