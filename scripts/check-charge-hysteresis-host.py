@@ -33,6 +33,12 @@ battery_src = (PACKAGE / 'ShengBattery.cpp').read_text(encoding='utf-8')
 missing = [tok for tok in REQUIRED_BATTERY_TOKENS if tok not in battery_src]
 if missing:
     raise SystemExit(f'FAIL charge-hysteresis contract: missing {missing} in ShengBattery.cpp')
+if '__atomic_load_n(&native_usb_stats[43], __ATOMIC_RELAXED) & 0xffffu' not in battery_src:
+    raise SystemExit('FAIL charge-hysteresis contract: native_usb_stats[43] must mask low 16 bits (& 0xffffu)')
+if '!chargeThermalEnabled || lastExternal != 1' in battery_src:
+    raise SystemExit('FAIL charge-hysteresis contract: !chargeThermalEnabled must not short-circuit suspendDone')
+if '!chargeThermalEnabled || (fccDone && thermalDone)' not in battery_src:
+    raise SystemExit('FAIL charge-hysteresis contract: markSleepSettledIfReady missing scoped thermalReady guard')
 
 diag_src = (PACKAGE / 'BootDiagExport.c').read_text(encoding='utf-8')
 for tok in ('unixnu_charge_hyst_target', 'unixnu_charge_hyst_band', 'unixnu_charge_full_once',

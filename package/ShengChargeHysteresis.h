@@ -92,7 +92,7 @@ typedef struct {
     uint8_t is_pd_adapter;     /* 1 for PD / PD_DRP / PD_PPS (6..8) */
     int32_t usb_mv;            /* USB VBUS in mV (<=0 if unavailable) */
     uint8_t ucsi_valid;        /* 1 if ucsi_chg counter is available */
-    uint32_t ucsi_chg;         /* monotonic UCSI chg counter (native_usb_stats[43]) */
+    uint32_t ucsi_chg;         /* 16-bit monotonic UCSI chg counter (native_usb_stats[43] & 0xffffu) */
     uint8_t adsp_faulted;      /* bm.charge_limit_faulted */
     uint8_t sleeping;          /* systemSleeping: hold steady across WillSleep (#294 synergy) */
     uint32_t cycle_seq;        /* bm.cycles_done */
@@ -469,10 +469,10 @@ static inline void sheng_charge_hyst_step(ShengChargeHyst *st,
                 }
                 uint32_t ucsi_delta = 0u;
                 if (in->ucsi_valid) {
-                    if (st->ucsi_prev_valid && in->ucsi_chg >= st->ucsi_prev) {
-                        ucsi_delta = in->ucsi_chg - st->ucsi_prev;
+                    if (st->ucsi_prev_valid) {
+                        ucsi_delta = (uint32_t)((in->ucsi_chg - st->ucsi_prev) & 0xffffu);
                     }
-                    st->ucsi_prev = in->ucsi_chg;
+                    st->ucsi_prev = in->ucsi_chg & 0xffffu;
                     st->ucsi_prev_valid = 1u;
                 } else {
                     st->ucsi_prev_valid = 0u;
@@ -520,7 +520,7 @@ static inline void sheng_charge_hyst_step(ShengChargeHyst *st,
             st->enters++;
             st->last_guard_cycle = in->cycle_seq;
             st->last_guard_ms = in->now_ms;
-            st->ucsi_prev = in->ucsi_chg;
+            st->ucsi_prev = in->ucsi_chg & 0xffffu;
             st->ucsi_prev_valid = in->ucsi_valid ? 1u : 0u;
             out->state = SHENG_CH_STATE_BYPASS;
             out->cmd_limit_pct = SHENG_CH_BYPASS_CMD_PCT;

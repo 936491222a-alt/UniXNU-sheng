@@ -342,6 +342,48 @@ static void test_pd_vbus_and_ucsi_guardrail(void) {
   in.cycle_seq = 8u; in.now_ms = 80000u; in.usb_mv = 4620;
   sheng_charge_hyst_step(&st, &in, &out);
   CHECK(out.state == SHENG_CH_STATE_COOLDOWN && st.guardrail_trips == 1u);
+
+  /* High-16-bit error counter (QcomDwc3 native_usb_stats[43] = chg | (errors << 16)) must NOT false-trip bypass,
+   * and 16-bit wraparound (0xfffe -> 0x0002 -> delta 4) must stay in bypass while delta 12 still trips cooldown. */
+  sheng_charge_hyst_init(&st);
+  in = make_in(82, 1u, 1u, 10000u);
+  in.ucsi_chg = 0x00010064u; /* errors=1, chg=100 */
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.ucsi_prev == 0x0064u && st.guardrail_trips == 0u);
+
+  in.cycle_seq = 2u; in.now_ms = 20000u;
+  in.ucsi_chg = 0x00050064u; /* errors 1 -> 5, chg unchanged (delta=0) */
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.ucsi_prev == 0x0064u && st.guardrail_trips == 0u);
+
+  in.cycle_seq = 3u; in.now_ms = 30000u;
+  in.ucsi_chg = 0x00ff0068u; /* errors 5 -> 255, chg +4 (< 12) */
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.ucsi_prev == 0x0068u && st.guardrail_trips == 0u);
+
+  /* 16-bit wraparound: 0xfffe -> 0x0002 has unsigned 16-bit delta 4 (< 12) -> stay in bypass. */
+  sheng_charge_hyst_init(&st);
+  in = make_in(82, 1u, 1u, 10000u);
+  in.ucsi_chg = 0x0003fffeu;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.ucsi_prev == 0xfffeu);
+
+  in.cycle_seq = 2u; in.now_ms = 20000u;
+  in.ucsi_chg = 0x00040002u; /* delta = (0x0002 - 0xfffe) & 0xffff = 4 */
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.ucsi_prev == 0x0002u && st.guardrail_trips == 0u);
+
+  /* 16-bit wraparound storm: 0xfffa -> 0x0006 has unsigned 16-bit delta 12 -> trips cooldown. */
+  sheng_charge_hyst_init(&st);
+  in = make_in(82, 1u, 1u, 10000u);
+  in.ucsi_chg = 0x0000fffau;
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_BYPASS && st.ucsi_prev == 0xfffau);
+
+  in.cycle_seq = 2u; in.now_ms = 20000u;
+  in.ucsi_chg = 0x00010006u; /* delta = (0x0006 - 0xfffa) & 0xffff = 12 */
+  sheng_charge_hyst_step(&st, &in, &out);
+  CHECK(out.state == SHENG_CH_STATE_COOLDOWN && out.cmd_limit_pct == 0u && st.guardrail_trips == 1u);
 }
 
 /* 6. Sensor anomalies, ADSP fault, missing battery, and freeze temp fail-safes. */

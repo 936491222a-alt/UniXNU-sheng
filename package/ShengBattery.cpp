@@ -213,8 +213,8 @@ class ShengBattery : public IOPMPowerSource {
             (bm.thermal_in_flight < 0 && bm.thermal_tries >= 3) || thermalHeldForFcc;
         const bool suspendDone = bm.suspend_wanted < 0 || bm.suspend_wanted == bm.suspend_acked ||
             (bm.suspend_in_flight < 0 && bm.suspend_tries >= SHENG_BATTMGR_SUSPEND_MAX_TRIES);
-        if (!systemSleeping || !wasUp || !chargeThermalEnabled || lastExternal != 1 ||
-            (fccDone && thermalDone && suspendDone)) {
+        const bool thermalReady = !chargeThermalEnabled || (fccDone && thermalDone);
+        if (!systemSleeping || !wasUp || lastExternal != 1 || (thermalReady && suspendDone)) {
             __atomic_store_n(&sleepSettledSeq, pendingSleepSeq, __ATOMIC_RELEASE);
             pendingSleepSeq = 0;
         }
@@ -651,7 +651,7 @@ class ShengBattery : public IOPMPowerSource {
         const int32_t battTempMc = s.temperature_valid ? (int32_t)s.temperature * 10 : THERMAL_NONE;
         const int32_t usbMv = ((bm.valid >> BmUsbVoltage) & 1u) ? (bm.value[BmUsbVoltage] / 1000) : 0;
         const bool ucsiValid = (&native_usb_stats != nullptr);
-        const uint32_t ucsiChg = ucsiValid ? __atomic_load_n(&native_usb_stats[43], __ATOMIC_RELAXED) : 0u;
+        const uint32_t ucsiChg = ucsiValid ? (__atomic_load_n(&native_usb_stats[43], __ATOMIC_RELAXED) & 0xffffu) : 0u;
 
         ShengChargeHystInput hin = {};
         hin.target_pct = hystTarget;
