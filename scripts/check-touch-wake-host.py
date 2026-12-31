@@ -19,8 +19,9 @@ if result.returncode != 0:
 
 # The wake branch must take its verdict from TouchWake.h, not from the last processed counter.
 source = (PACKAGE / 'TouchProbe.cpp').read_text()
-start = source.index('if (work & TouchDisplayWake) {')
-branch = source[start:source.index('const auto lidAction', start)]
+start = source.index('if (work & (TouchDisplayWake | TouchRefreshChanged)) {')
+verdict_end = source.index('if (work & TouchRefreshChanged) {', start)
+branch = source[start:verdict_end]
 if 'touch_wake_scan_live(' not in branch or 'lastCounter' in branch:
     raise SystemExit('FAIL: the wake branch does not use touch_wake_scan_live alone')
 print(result.stdout.strip())

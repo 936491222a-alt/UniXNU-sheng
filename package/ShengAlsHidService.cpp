@@ -36,7 +36,32 @@ void sheng_als_event_set_double(IOHIDEvent *event, uint32_t field, uint64_t bits
 }
 
 class ShengAlsHidService;
-static ShengAlsHidService *volatile gAlsHidService = nullptr;
+static ShengAlsHidService *gAlsHidService = nullptr;
+static IOSimpleLock *gAlsServiceLock = nullptr;
+
+static IOSimpleLock *ensureAlsServiceLock() {
+    IOSimpleLock *lock = __atomic_load_n(&gAlsServiceLock, __ATOMIC_ACQUIRE);
+    if (lock) return lock;
+    IOSimpleLock *created = IOSimpleLockAlloc();
+    if (!created) return nullptr;
+    IOSimpleLock *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&gAlsServiceLock, &expected, created, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        IOSimpleLockFree(created);
+        return expected;
+    }
+    return created;
+}
+
+static ShengAlsHidService *acquireAlsHidService() {
+    IOSimpleLock *lock = ensureAlsServiceLock();
+    if (!lock) return nullptr;
+    IOSimpleLockLock(lock);
+    ShengAlsHidService *svc = gAlsHidService;
+    if (svc) svc->retain();
+    IOSimpleLockUnlock(lock);
+    return svc;
+}
 
 class ShengAlsHidService : public IOHIDEventService {
     OSDeclareDefaultStructors(ShengAlsHidService)
@@ -57,6 +82,8 @@ class ShengAlsHidService : public IOHIDEventService {
     uint32_t lastLux = 0u;
     uint32_t lastKelvin = 0u;
     bool hasSample = false;
+    bool stopping = false;
+    uint32_t inFlight = 0u;
 
     static uint64_t nowMs() {
         uint64_t ns = 0;
@@ -206,14 +233,39 @@ public:
         publishContainerID();
 
         native_als_hid_stats[6] = static_cast<int32_t>(filter.report_interval_us);
-        __atomic_store_n(&gAlsHidService, this, __ATOMIC_RELEASE);
+        IOSimpleLock *svcLock = ensureAlsServiceLock();
+        if (!svcLock) return false;
+        IOLockLock(stateLock);
+        stopping = false;
+        inFlight = 0u;
+        IOLockUnlock(stateLock);
+        IOSimpleLockLock(svcLock);
+        gAlsHidService = this;
+        IOSimpleLockUnlock(svcLock);
         native_als_hid_stats[0] = 1;
         return true;
     }
 
+    void detachGlobalAndDrain() {
+        if (IOSimpleLock *svcLock = ensureAlsServiceLock()) {
+            IOSimpleLockLock(svcLock);
+            if (gAlsHidService == this) gAlsHidService = nullptr;
+            IOSimpleLockUnlock(svcLock);
+        }
+        if (stateLock) {
+            IOLockLock(stateLock);
+            stopping = true;
+            while (inFlight > 0u) {
+                IOLockUnlock(stateLock);
+                IOSleep(1);
+                IOLockLock(stateLock);
+            }
+            IOLockUnlock(stateLock);
+        }
+    }
+
     void handleStop(IOService *provider) override {
-        ShengAlsHidService *expected = this;
-        (void)__atomic_compare_exchange_n(&gAlsHidService, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        detachGlobalAndDrain();
         native_als_hid_stats[0] = 0;
         if (dispatchTimer) {
             dispatchTimer->cancelTimeout();
@@ -224,8 +276,7 @@ public:
     }
 
     void free() override {
-        ShengAlsHidService *expected = this;
-        (void)__atomic_compare_exchange_n(&gAlsHidService, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        detachGlobalAndDrain();
         if (dispatchTimer) {
             dispatchTimer->cancelTimeout();
             if (workLoop) workLoop->removeEventSource(dispatchTimer);
@@ -300,23 +351,51 @@ public:
     }
 
     void onLuxSample(uint32_t mlux) {
-        if (!stateLock || !dispatchTimer) return;
+        if (!stateLock) return;
         IOLockLock(stateLock);
+        if (stopping || !dispatchTimer) {
+            IOLockUnlock(stateLock);
+            return;
+        }
         pendingMlux = mlux;
         pendingMluxValid = true;
+        ++inFlight;
+        IOTimerEventSource *timer = dispatchTimer;
         IOLockUnlock(stateLock);
         native_als_hid_stats[1] = native_als_hid_stats[1] + 1;
-        dispatchTimer->setTimeoutUS(1);
+        timer->setTimeoutUS(1);
+        IOLockLock(stateLock);
+        --inFlight;
+        IOLockUnlock(stateLock);
     }
 
     void onCctSample(uint32_t kelvin) {
-        if (!stateLock || !dispatchTimer || kelvin == 0u) return;
+        if (!stateLock || kelvin == 0u) return;
         IOLockLock(stateLock);
+        if (stopping || !dispatchTimer) {
+            IOLockUnlock(stateLock);
+            return;
+        }
         pendingKelvin = kelvin;
         pendingKelvinValid = true;
+        ++inFlight;
+        IOTimerEventSource *timer = dispatchTimer;
         IOLockUnlock(stateLock);
         native_als_hid_stats[8] = native_als_hid_stats[8] + 1;
-        dispatchTimer->setTimeoutUS(1);
+        timer->setTimeoutUS(1);
+        IOLockLock(stateLock);
+        --inFlight;
+        IOLockUnlock(stateLock);
+    }
+
+    void invalidateSamples() {
+        if (!stateLock) return;
+        IOLockLock(stateLock);
+        pendingMluxValid = false;
+        pendingKelvinValid = false;
+        hasSample = false;
+        lastKelvin = 0u;
+        IOLockUnlock(stateLock);
     }
 };
 
@@ -327,15 +406,34 @@ extern "C" IOService *sheng_als_hid_allocate(void) {
 }
 
 extern "C" int sheng_als_hid_active(void) {
-    return __atomic_load_n(&gAlsHidService, __ATOMIC_ACQUIRE) != nullptr ? 1 : 0;
+    IOSimpleLock *svcLock = ensureAlsServiceLock();
+    if (!svcLock) return 0;
+    IOSimpleLockLock(svcLock);
+    const int active = (gAlsHidService != nullptr) ? 1 : 0;
+    IOSimpleLockUnlock(svcLock);
+    return active;
 }
 
 extern "C" void sheng_als_hid_report_lux(uint32_t mlux) {
-    ShengAlsHidService *svc = __atomic_load_n(&gAlsHidService, __ATOMIC_ACQUIRE);
-    if (svc) svc->onLuxSample(mlux);
+    ShengAlsHidService *svc = acquireAlsHidService();
+    if (svc) {
+        svc->onLuxSample(mlux);
+        svc->release();
+    }
 }
 
 extern "C" void sheng_als_hid_report_cct(uint32_t kelvin) {
-    ShengAlsHidService *svc = __atomic_load_n(&gAlsHidService, __ATOMIC_ACQUIRE);
-    if (svc) svc->onCctSample(kelvin);
+    ShengAlsHidService *svc = acquireAlsHidService();
+    if (svc) {
+        svc->onCctSample(kelvin);
+        svc->release();
+    }
+}
+
+extern "C" void sheng_als_hid_invalidate(void) {
+    ShengAlsHidService *svc = acquireAlsHidService();
+    if (svc) {
+        svc->invalidateSamples();
+        svc->release();
+    }
 }

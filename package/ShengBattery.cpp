@@ -1049,6 +1049,10 @@ class ShengBattery : public IOPMPowerSource {
                 self->lastCtMs = 0;
                 self->pendingSleepSeq = 0;
                 if (self->wasUp) {
+                    // Invalidate any stale sleep CHG_ONLY targets before refresh/pump so wake never
+                    // retries an outdated sleep thermal/FCC goal; recompute awake policy immediately.
+                    sheng_battmgr_set_thermal_level(&self->bm, -1);
+                    sheng_battmgr_set_fcc_ua(&self->bm, 0u);
                     if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)
                         self->auth.due_ms = chargeNowMs();
                     if (sheng_dp_altmode_start && self->panTimer && !self->panAcked) {
@@ -1058,6 +1062,9 @@ class ShengBattery : public IOPMPowerSource {
                     self->syncChargeLimit();
                     sheng_battmgr_refresh(&self->bm, 1);
                     self->observeCable();
+                    if (self->chargeThermalEnabled && self->lastExternal == 1) {
+                        self->stepChargeThermal(true, false);
+                    }
                     self->updateChargeThermalTimer(self->lastExternal == 1);
                     self->pump();
                     self->refresh->setTimeoutMS(self->refreshIntervalMs());

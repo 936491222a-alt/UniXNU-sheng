@@ -106,6 +106,42 @@ volatile uint32_t gStandbyWaitNeeded;
 volatile uint32_t gMmioReady = 1u;
 volatile uint32_t gClocksGating = 0u;
 volatile uint32_t gMmioUsers = 0u;
+volatile uint32_t gStandbyEntering = 0u;
+volatile uint32_t gRefreshSwitchActive = 0u;
+volatile uint32_t gPanelColdResetPending = 0u;
+
+inline void decRefreshUsers() {
+    uint32_t cur = __atomic_load_n(&gRefreshSwitchActive, __ATOMIC_RELAXED);
+    while (cur > 0u && !__atomic_compare_exchange_n(
+                           &gRefreshSwitchActive, &cur, cur - 1u, true,
+                           __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+}
+
+extern "C" bool sheng_display_standby_refresh_enter(void) {
+    if (__builtin_expect(__atomic_load_n(&gStandbyEntering, __ATOMIC_ACQUIRE) != 0u ||
+                         __atomic_load_n(&gClocksGating, __ATOMIC_ACQUIRE) != 0u ||
+                         __atomic_load_n(&gMmioReady, __ATOMIC_ACQUIRE) == 0u, 0)) {
+        return false;
+    }
+    __atomic_fetch_add(&gRefreshSwitchActive, 1u, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&gStandbyEntering, __ATOMIC_SEQ_CST) != 0u ||
+                         __atomic_load_n(&gClocksGating, __ATOMIC_SEQ_CST) != 0u ||
+                         __atomic_load_n(&gMmioReady, __ATOMIC_SEQ_CST) == 0u, 0)) {
+        decRefreshUsers();
+        return false;
+    }
+    return true;
+}
+
+extern "C" void sheng_display_standby_refresh_exit(void) {
+    __asm__ volatile("dsb sy" ::: "memory");
+    decRefreshUsers();
+}
+
+extern "C" bool sheng_display_standby_consume_cold_reset(void) {
+    return __atomic_exchange_n(&gPanelColdResetPending, 0u, __ATOMIC_ACQ_REL) != 0u;
+}
 
 inline void decMmioUsers() {
     uint32_t cur = __atomic_load_n(&gMmioUsers, __ATOMIC_RELAXED);
@@ -404,9 +440,11 @@ constexpr uint32_t kShengDmaScheduleLine = (2u + 138u) + 2032u + 1u;
 // targets the first VFP line so the panel command lands inside the current
 // frame's VBLANK instead of waiting for VIDEO_DONE + several ms. Used only when
 // the panel frame-rate control group changes.
-bool sendDualDsiVideoDcsLongBatch(StandbyState *st, const uint8_t *packets, uint32_t bytes) {
+// Returns: 0 on full dual-DSI completion, -1 on invalid args, -4 if DMA TX was armed on hardware
+// but timed out (partial or full TX uncertainty; caller must restore panel FRC or fault).
+int sendDualDsiVideoDcsLongBatch(StandbyState *st, const uint8_t *packets, uint32_t bytes) {
     if (!st->dmaBuf || !st->dmaPa || !st->dsi[0].va || !st->dsi[1].va ||
-        !packets || !bytes || (bytes & 3u) || bytes > 1024u) return false;
+        !packets || !bytes || (bytes & 3u) || bytes > 1024u) return -1;
     const uint64_t t0 = mach_absolute_time();
     memcpy(st->dmaBuf, packets, bytes);
     for (uint32_t line = 0; line < bytes; line += 64u) {
@@ -415,17 +453,20 @@ bool sendDualDsiVideoDcsLongBatch(StandbyState *st, const uint8_t *packets, uint
 
     uint32_t savedDmaCtl[2] = {0u, 0u};
     uint32_t savedCtrl[2] = {0u, 0u};
+    uint32_t savedTrigCtrl[2] = {0u, 0u};
+    uint32_t savedDmaSched[2] = {0u, 0u};
     for (unsigned i = 0; i < 2; ++i) {
         const uintptr_t va = st->dsi[i].va;
         savedDmaCtl[i] = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL));
         savedCtrl[i] = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL));
+        savedTrigCtrl[i] = rd32(va, sheng_dsi_reg_off(kDsiXmlTrigCtrl));
+        savedDmaSched[i] = rd32(va, sheng_dsi_reg_off(kDsiXmlDmaScheduleCtrl));
         wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL),
              (savedDmaCtl[i] & ~SHENG_DSI_CMD_DMA_BROADCAST_EN & ~SHENG_DSI_CMD_DMA_LOW_POWER) |
              SHENG_DSI_CMD_DMA_FROM_FB);
         wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL),
              savedCtrl[i] | SHENG_DSI_CTRL_ENABLE | SHENG_DSI_CTRL_CMD_MODE_EN);
-        const uint32_t trig = rd32(va, sheng_dsi_reg_off(kDsiXmlTrigCtrl));
-        wr32(va, sheng_dsi_reg_off(kDsiXmlTrigCtrl), trig | kDsiTrigBlockDmaWithinFrame);
+        wr32(va, sheng_dsi_reg_off(kDsiXmlTrigCtrl), savedTrigCtrl[i] | kDsiTrigBlockDmaWithinFrame);
         const uint32_t intr = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL));
         wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL),
              sheng_dsi_intr_clear_word(intr, SHENG_DSI_IRQ_CMD_DMA_DONE | SHENG_DSI_IRQ_VIDEO_DONE));
@@ -462,7 +503,8 @@ bool sendDualDsiVideoDcsLongBatch(StandbyState *st, const uint8_t *packets, uint
 
     for (unsigned i = 0; i < 2; ++i) {
         const uintptr_t va = st->dsi[i].va;
-        wr32(va, sheng_dsi_reg_off(kDsiXmlDmaScheduleCtrl), 0u);
+        wr32(va, sheng_dsi_reg_off(kDsiXmlDmaScheduleCtrl), savedDmaSched[i]);
+        wr32(va, sheng_dsi_reg_off(kDsiXmlTrigCtrl), savedTrigCtrl[i]);
         wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL), savedCtrl[i]);
         wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL), savedDmaCtl[i]);
     }
@@ -471,13 +513,13 @@ bool sendDualDsiVideoDcsLongBatch(StandbyState *st, const uint8_t *packets, uint
     st->audit.last_dcs_us = us > 0xffffffffu ? 0xffffffffu : static_cast<uint32_t>(us);
     if (done[0] && done[1]) {
         ++st->audit.dcs_tx_ok;
-        return true;
+        return 0;
     }
     ++st->audit.dcs_tx_fail;
     st->audit.last_err = -0x200;
     IOLog("sheng panel frc: DCS timeout (dsi0=%u dsi1=%u %llu us)\n",
           done[0] ? 1u : 0u, done[1] ? 1u : 0u, us);
-    return false;
+    return -4;
 }
 
 // One 4-byte MIPI DCS short write (0 params).
@@ -691,6 +733,17 @@ void setupDsiLpCmd(StandbyState *st) {
 }
 // Executes Stage 1C (and Stage 1D if gateClocks) sleep entry without holding st->lock across sleeps.
 bool executeEnterStandby(StandbyState *st, bool gateClocks, bool forSystemSleep) {
+    // Wait for any in-flight DPU9/DSI refresh-rate switch transaction to complete before
+    // sending DISPLAY_OFF/SLEEP_IN or stopping the timing engines.
+    for (unsigned waitMs = 0; waitMs < 200u; ++waitMs) {
+        if (__atomic_load_n(&gRefreshSwitchActive, __ATOMIC_ACQUIRE) == 0u) break;
+        IOSleep(1);
+    }
+    if (__atomic_load_n(&gRefreshSwitchActive, __ATOMIC_ACQUIRE) != 0u) {
+        st->audit.last_err = -24;
+        IOLog("sheng disp standby: refresh switch still active, aborting standby entry\n");
+        return false;
+    }
     if (!captureBaselineIfNeeded(st)) {
         st->audit.last_err = -20;
         return false;
@@ -801,6 +854,10 @@ bool executeExitStandby(StandbyState *st, bool finalRestore) {
             panelInitFailed = true;
             st->audit.last_err = -23;
             IOLog("sheng disp standby: panel cold init retry failed (%d), skipping SLEEP_OUT/DISPLAY_ON\n", initRc);
+        } else {
+            // Cold panel init rewrites B2=0x91/B3=0x40 (60/120 Hz FRC group); notify DPU9 to replay
+            // non-60/120 Hz FRC settings on restart.
+            __atomic_store_n(&gPanelColdResetPending, 1u, __ATOMIC_RELEASE);
         }
     }
 
@@ -902,6 +959,7 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                     continue;
                 }
                 st->state = d.next_state;
+                __atomic_store_n(&gStandbyEntering, 1u, __ATOMIC_SEQ_CST);
                 __atomic_store_n(&gStandbyWaitNeeded, 1u, __ATOMIC_RELEASE);
                 __atomic_store_n(&gMmioReady, 0u, __ATOMIC_RELEASE);
                 actionForSystemSleep = sysSleeping;
@@ -933,6 +991,7 @@ void standbyWorkerThread(void *arg, wait_result_t) {
         if (action == SHENG_DISP_ACTION_ENTER_SOFT || action == SHENG_DISP_ACTION_ENTER_CLKGATE) {
             const bool ok = executeEnterStandby(st, action == SHENG_DISP_ACTION_ENTER_CLKGATE, actionForSystemSleep);
             IOLockLock(st->lock);
+            __atomic_store_n(&gStandbyEntering, 0u, __ATOMIC_RELEASE);
             if (ok) {
                 st->state = SHENG_DISP_STATE_ASLEEP;
                 st->audit.consec_timeouts = 0u;
@@ -944,6 +1003,7 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                 st->state = st->audit.consec_timeouts >= SHENG_DISP_STANDBY_MAX_TIMEOUTS
                     ? SHENG_DISP_STATE_FAULTED : SHENG_DISP_STATE_AWAKE;
                 __atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);
+                syncMmioReadyLocked(st);
                 sampleAuditLocked(st);
                 st->cachedRow = st->audit;
                 thread_wakeup(reinterpret_cast<event_t>(&st->awakeEvent));
@@ -1031,9 +1091,9 @@ static int panelFrcSendSequence(const uint8_t (*cmds)[2], unsigned count) {
     IOLockLock(st->lock);
     const bool ready = !st->clocksGated && !st->inSystemSleep &&
         (st->state == SHENG_DISP_STATE_AWAKE || st->state == SHENG_DISP_STATE_FAULTED);
-    const bool sent = ready && sendDualDsiVideoDcsLongBatch(st, packets, static_cast<uint32_t>(used));
+    const int rc = ready ? sendDualDsiVideoDcsLongBatch(st, packets, static_cast<uint32_t>(used)) : -3;
     IOLockUnlock(st->lock);
-    return sent ? 0 : -3;
+    return rc;
 }
 
 // Linux nt36532e_seamless_mode_pre_kickoff(): a 60 Hz source moving to a different

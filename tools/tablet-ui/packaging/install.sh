@@ -63,19 +63,53 @@ pkill_if_running() {
     return 0
 }
 
-echo "==> [1/5] Installing ${APP_NAME} to /Applications"
-if [ -d "/Applications/$APP_NAME" ]; then
-    pkill_if_running ShengTabletUI 1
-    /bin/rm -rf "/Applications/$APP_NAME"
+echo "==> [1/5] Installing ${APP_NAME} to /Applications (root:wheel, atomic)"
+STAGE_DIR=$(/usr/bin/mktemp -d "/Applications/.${APP_NAME}.stage.XXXXXX")
+BACKUP_DIR=""
+cleanup_stage() {
+    [ -n "${STAGE_DIR:-}" ] && [ -d "$STAGE_DIR" ] && /bin/rm -rf "$STAGE_DIR"
+    [ -n "${BACKUP_DIR:-}" ] && [ -d "$BACKUP_DIR" ] && /bin/rm -rf "$BACKUP_DIR"
+}
+trap cleanup_stage EXIT INT TERM
+/bin/chmod 755 "$STAGE_DIR"
+/usr/sbin/chown root:wheel "$STAGE_DIR"
+/usr/bin/ditto "$HERE/$APP_NAME" "$STAGE_DIR/$APP_NAME"
+# Normalize ownership/permissions/ACLs so no non-root user can tamper with the LoginWindow app.
+/usr/sbin/chown -R root:wheel "$STAGE_DIR/$APP_NAME"
+/bin/chmod -RN "$STAGE_DIR/$APP_NAME" 2>/dev/null || true
+/bin/chmod -R go-w "$STAGE_DIR/$APP_NAME"
+/bin/chmod 755 "$STAGE_DIR/$APP_NAME" \
+    "$STAGE_DIR/$APP_NAME/Contents" \
+    "$STAGE_DIR/$APP_NAME/Contents/MacOS" \
+    "$STAGE_DIR/$APP_NAME/Contents/MacOS/ShengTabletUI"
+/usr/bin/codesign --verify --strict "$STAGE_DIR/$APP_NAME"
+if [ -L "/Applications/$APP_NAME" ]; then
+    echo "Refusing to replace symlink at /Applications/$APP_NAME" >&2
+    exit 1
 fi
-/usr/bin/ditto "$HERE/$APP_NAME" "/Applications/$APP_NAME"
-/bin/chmod 755 "/Applications/$APP_NAME/Contents/MacOS/ShengTabletUI"
+pkill_if_running ShengTabletUI 1
+if [ -d "/Applications/$APP_NAME" ]; then
+    BACKUP_DIR=$(/usr/bin/mktemp -d "/Applications/.${APP_NAME}.backup.XXXXXX")
+    /bin/chmod 700 "$BACKUP_DIR"
+    /bin/mv "/Applications/$APP_NAME" "$BACKUP_DIR/$APP_NAME"
+fi
+if ! /bin/mv "$STAGE_DIR/$APP_NAME" "/Applications/$APP_NAME"; then
+    if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR/$APP_NAME" ]; then
+        /bin/mv "$BACKUP_DIR/$APP_NAME" "/Applications/$APP_NAME" || true
+    fi
+    exit 1
+fi
+if [ -n "$BACKUP_DIR" ]; then
+    /bin/rm -rf "$BACKUP_DIR"
+    BACKUP_DIR=""
+fi
+/bin/rm -rf "$STAGE_DIR"
+STAGE_DIR=""
 /bin/rm -f /usr/local/bin/sheng-hid-probe-ent
 
 echo "==> [2/5] Installing probe tool to /usr/local/bin"
 /bin/mkdir -p /usr/local/bin
-/bin/cp "$HERE/bin/sheng-hid-probe" /usr/local/bin/
-/bin/chmod 755 /usr/local/bin/sheng-hid-probe
+/usr/bin/install -m 755 -o root -g wheel "$HERE/bin/sheng-hid-probe" /usr/local/bin/sheng-hid-probe
 
 echo "==> [3/5] Configuring keyboardtype and default vkbd backend"
 KBPLIST=/Library/Preferences/com.apple.keyboardtype.plist
@@ -104,8 +138,9 @@ echo "==> [4/5] Installing LaunchAgent ($PLIST_DST)"
 /usr/bin/install -m 644 -o root -g wheel "$HERE/$LABEL.plist" "$PLIST_DST"
 
 /bin/mkdir -p /Library/ShengTabletUI
-/bin/cp "$HERE/uninstall.sh" /Library/ShengTabletUI/uninstall.sh
-/bin/chmod 755 /Library/ShengTabletUI/uninstall.sh
+/usr/sbin/chown root:wheel /Library/ShengTabletUI
+/bin/chmod 755 /Library/ShengTabletUI
+/usr/bin/install -m 755 -o root -g wheel "$HERE/uninstall.sh" /Library/ShengTabletUI/uninstall.sh
 
 echo "==> [5/5] Starting LaunchAgent in console GUI and LoginWindow sessions"
 CONSOLE_USER=$(/usr/bin/stat -f %Su /dev/console 2>/dev/null || echo "")

@@ -979,6 +979,36 @@ int main() {
     gHostFrcPreHook = nullptr;
     gHostFrcPostHook = nullptr;
     gHostTouchRefreshHook = nullptr;
+
+    // 6b. Partial DSI FRC timeout (rc = -4 on 120->144 where no frc_pre runs) must still restore old FRC.
+    assert(ops->setRefreshRate(ops->context, 120u) && ops->getRefreshRate(ops->context) == 120u);
+    static unsigned hostRestore120Calls = 0u;
+    hostRestore120Calls = 0u;
+    gHostFrcPostHook = [](uint32_t hz) -> int {
+        if (hz == 144u) return -4; // hardware DMA TX armed but one DSI link timed out
+        assert(hz == 120u);
+        ++hostRestore120Calls;
+        return 0;
+    };
+    assert(!ops->setRefreshRate(ops->context, 144u));
+    assert(hostRestore120Calls == 1u && !gDpu9.refreshFault && ops->getRefreshRate(ops->context) == 120u);
+    gHostFrcPostHook = nullptr;
+
+    // 6c. Standby refresh-exclusion hook must reject switching while standby is entering.
+    static unsigned hostRefreshExitCalls = 0u;
+    hostRefreshExitCalls = 0u;
+    gHostRefreshEnterHook = []() -> bool { return false; };
+    gHostRefreshExitHook = []() { ++hostRefreshExitCalls; };
+    assert(!ops->setRefreshRate(ops->context, 144u));
+    assert(hostRefreshExitCalls == 0u && native_dpu9_refresh_diag[3] == 2u);
+    gHostRefreshEnterHook = nullptr;
+    gHostRefreshExitHook = nullptr;
+
+    // 6d. Exercise all 7 discrete refresh modes (30/48/50/60/90/120/144 Hz).
+    for (uint32_t hz : {30u, 48u, 50u, 60u, 90u, 120u, 144u}) {
+        assert(ops->setRefreshRate(ops->context, hz) && ops->getRefreshRate(ops->context) == hz);
+    }
+
     assert(ops->setRefreshRate(ops->context, 144u) && ops->getRefreshRate(ops->context) == 144u);
     mock.autoRefresh = false;
     assert(!ops->setRefreshRate(ops->context, 75u));
@@ -2029,6 +2059,75 @@ int main() {
         mock.clearOnCtlFlushRead = mock.ctlFlushReads + 1u;
         ops->stop(ops->context);
         assert(gHostMmioActive == 0u && gHostMmioEnters == gHostMmioExits && gHostMmioDenied > 0u);
+    }
+
+    // Combined B5 PCC + B6 refresh + cold-reset FRC recovery tests (isolated at end so earlier
+    // layer histogram counters stay unmodified).
+    {
+        mock.mdp[kCtlFlushOff] = 0u;
+        mock.clearOnCtlFlushRead = 0u;
+        mock.autoRefresh = true;
+        assert(ops->start(ops->context, 3048u, 2032u, 144u));
+        sm8550_dpu9::Matrix warm = sm8550_dpu9::kUnityMatrix;
+        warm.q[0] = sm8550_dpu9::kQ32One;
+        warm.q[4] = (sm8550_dpu9::kQ32One * 9) / 10;
+        warm.q[8] = (sm8550_dpu9::kQ32One * 8) / 10;
+        sm8550_dpu9::Matrix got{};
+        assert(sheng_dpu9_get_matrix(16u, &got) == 22);
+        assert(sheng_dpu9_set_matrix(16u, &warm) == 22);
+        assert(sheng_dpu9_get_matrix(0u, nullptr) == 22);
+        const uint32_t pccBefore = native_dpu9_color_diag[5];
+        assert(sheng_dpu9_set_matrix(0u, &warm) == 0);
+        assert(native_dpu9_color_diag[5] == pccBefore + 1u && !gPccPending);
+        assert(sheng_dpu9_get_matrix(0u, &got) == 0 && memcmp(&got, &warm, sizeof(got)) == 0);
+        sm8550_dpu9::Matrix bad = sm8550_dpu9::kUnityMatrix;
+        bad.q[0] = sm8550_dpu9::kQ32One * 100LL;
+        assert(sheng_dpu9_set_matrix(0u, &bad) == 22);
+        assert(sheng_dpu9_get_matrix(0u, &got) == 0 && memcmp(&got, &warm, sizeof(got)) == 0);
+
+        mock.autoRefresh = false;
+        mock.mdp[kCtlFlushOff] = (1u << 17);
+        sm8550_dpu9::Matrix cooler = sm8550_dpu9::kUnityMatrix;
+        cooler.q[8] = (sm8550_dpu9::kQ32One * 85) / 100;
+        const uint32_t pccBeforeDefer = native_dpu9_color_diag[5];
+        assert(sheng_dpu9_set_matrix(0u, &cooler) == 0);
+        assert(native_dpu9_color_diag[5] == pccBeforeDefer && gPccPending);
+        mock.mdp[kCtlFlushOff] = 0u;
+        mock.autoRefresh = true;
+        assert(ops->setRefreshRate(ops->context, 60u) && ops->getRefreshRate(ops->context) == 60u);
+        assert(gPccPending);
+        assert(ops->present(ops->context, nullptr, 0u, false, &hint));
+        assert(!gPccPending && native_dpu9_color_diag[5] == pccBeforeDefer + 1u);
+        assert(sheng_dpu9_set_matrix(0u, nullptr) == 0);
+
+        static bool coldPending = true;
+        static unsigned coldFrcCalls = 0u;
+        coldPending = true;
+        coldFrcCalls = 0u;
+        gHostConsumeColdResetHook = []() -> bool {
+            bool v = coldPending;
+            coldPending = false;
+            return v;
+        };
+        gHostFrcPostHook = [](uint32_t hz) -> int {
+            assert(hz == 144u);
+            ++coldFrcCalls;
+            return -3;
+        };
+        assert(ops->start(ops->context, 3048u, 2032u, 144u));
+        assert(coldFrcCalls == 1u && gDpu9.refreshFault);
+        coldPending = true;
+        gHostFrcPostHook = [](uint32_t hz) -> int {
+            assert(hz == 144u);
+            ++coldFrcCalls;
+            return 0;
+        };
+        assert(ops->start(ops->context, 3048u, 2032u, 144u));
+        assert(coldFrcCalls == 2u && !gDpu9.refreshFault);
+        gHostConsumeColdResetHook = nullptr;
+        gHostFrcPostHook = nullptr;
+        mock.autoRefresh = false;
+        ops->stop(ops->context);
     }
 
     std::printf("PASS: ShengDpu9Backend v2 host test (2-LM src_split, 4-layer, DP-safe 0x0f0f slots, LM0+1 blend, VIG0 QoS, SmartDMA REC1, CTL_LAYER_EXT4, DMA4/5 release, split QSEED4+CSC10, UBWC data+meta, 3-stage busy, mainline lifetime/deadline/clear-order guards, cursor seam, layer counters, keyless stop, routing-only flush, latch acknowledgments, lock allocation, mapped extents, pending DMA4/5, retired anchors, UBWC pending/commit/invalidate, wake layout invalidation, DISP_CC MMIO enter/exit gating)\n");

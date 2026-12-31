@@ -45,6 +45,7 @@ extern uint64_t sheng_als_now_ms(void) __attribute__((weak_import));
 extern int sheng_als_hid_active(void) __attribute__((weak_import));
 extern void sheng_als_hid_report_lux(uint32_t mlux) __attribute__((weak_import));
 extern void sheng_als_hid_report_cct(uint32_t kelvin) __attribute__((weak_import));
+extern void sheng_als_hid_invalidate(void) __attribute__((weak_import));
 
 #define SHENG_ALS_CLIENT_PORT 0x4001u
 #define SHENG_ALS_DATA_TYPE   "ambient_light"
@@ -315,6 +316,10 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
         return;
     }
     if (is_cct) {
+        if (!active) {
+            native_als_stats[12]++;
+            return;
+        }
         const uint32_t count = ev.data_count < QSH_MAX_SENSOR_VALUES ? ev.data_count : QSH_MAX_SENSOR_VALUES;
         native_als_cct_stats[3]++;
         native_als_cct_stats[6] = (int32_t)ev.data_count;
@@ -370,6 +375,7 @@ static void als_service_event(void *ctx, QcomQrtr *q, uint32_t service, uint32_t
         native_als_cct_stats[0] = 1;
         native_als_cct_stats[1] = 0;
         native_als_cct_stats[2] = 0;
+        if (&sheng_als_hid_invalidate) sheng_als_hid_invalidate();
         return;
     }
     if (gAls.svc_up && gAls.remote_node == node && gAls.remote_port == port) return;
@@ -410,6 +416,7 @@ void sheng_als_notify_display(int active)
     const uint32_t next = active ? 1u : 0u;
     __atomic_store_n(&gAls.display_active, next, __ATOMIC_RELEASE);
     native_als_stats[14] = (int32_t)next;
+    if (!next && &sheng_als_hid_invalidate) sheng_als_hid_invalidate();
 }
 
 void sheng_als_attach(void)

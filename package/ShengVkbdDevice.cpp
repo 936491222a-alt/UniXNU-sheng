@@ -15,8 +15,15 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
+#include <sys/kauth.h>
+#include <sys/proc.h>
+#include <sys/vnode.h>
 
-extern "C" unsigned kauth_getuid(void);
+extern "C" {
+void *get_bsdtask_info(task_t);
+vnode_t proc_getexecutablevnode(proc_t);
+vfs_context_t vfs_context_kernel(void);
+}
 
 #if defined(__APPLE__)
 #define VKBD_CONST __attribute__((section("__DATA_CONST,__const")))
@@ -137,16 +144,18 @@ class ShengVkbdDevice : public IOHIDDevice {
         return emitOnGate(this, &p, nullptr, nullptr, nullptr);
     }
 
-    void releaseAllKeys() {
+    IOReturn releaseAllKeys() {
         curMods = 0;
         memset(curKeys, 0, sizeof(curKeys));
         if (watchdogTimer) watchdogTimer->cancelTimeout();
-        emitKey(0, curKeys);
+        IOReturn kr = emitKey(0, curKeys);
         if (consumerDown) {
             consumerDown = false;
             consumerUsage = 0;
-            emitConsumer(0);
+            const IOReturn ckr = emitConsumer(0);
+            if (kr == kIOReturnSuccess) kr = ckr;
         }
+        return kr;
     }
 
     static void watchdogFired(OSObject *owner, IOTimerEventSource *) {
@@ -173,23 +182,28 @@ class ShengVkbdDevice : public IOHIDDevice {
         });
     }
 
-    void applyFeatureOnGate(const FeaturePacket *p) {
-        if (stopping || !p || p->length < 1) return;
+    IOReturn applyFeatureOnGate(const FeaturePacket *p) {
+        if (stopping) return kIOReturnOffline;
+        if (!p || p->length < 1) {
+            sheng_vkbd_stats[4] = sheng_vkbd_stats[4] + 1;
+            return kIOReturnBadArgument;
+        }
         // Locate op byte (1/2/3): tolerate report ID 7 either present at [0] or stripped by IOHIDFamily.
         uint32_t off = p->length;
         if (p->bytes[0] == 1 || p->bytes[0] == 2 || p->bytes[0] == 3) {
             off = 0;
-        } else if (p->length >= 2 && (p->bytes[1] == 1 || p->bytes[1] == 2 || p->bytes[1] == 3)) {
+        } else if (p->length >= 2 && p->bytes[0] == kVKBDFeatureReportID &&
+                   (p->bytes[1] == 1 || p->bytes[1] == 2 || p->bytes[1] == 3)) {
             off = 1;
         } else {
             sheng_vkbd_stats[4] = sheng_vkbd_stats[4] + 1;
-            return;
+            return kIOReturnBadArgument;
         }
 
         if (p->bytes[off] == 1) {
             if (p->length < off + 8) {
                 sheng_vkbd_stats[4] = sheng_vkbd_stats[4] + 1;
-                return;
+                return kIOReturnBadArgument;
             }
             const uint8_t nextMods = p->bytes[off + 1];
             uint8_t nextKeys[6] = {0};
@@ -203,40 +217,48 @@ class ShengVkbdDevice : public IOHIDDevice {
                 }
                 if (!dup && count < 6) nextKeys[count++] = u;
             }
+            const IOReturn kr = emitKey(nextMods, nextKeys);
+            if (kr != kIOReturnSuccess) return kr;
             curMods = nextMods;
             memcpy(curKeys, nextKeys, sizeof(curKeys));
-            emitKey(curMods, curKeys);
             bool anyDown = (curMods != 0);
             for (int i = 0; i < 6; ++i) anyDown = anyDown || (curKeys[i] != 0);
             if (watchdogTimer) {
                 watchdogTimer->cancelTimeout();
                 if (anyDown) watchdogTimer->setTimeoutMS(kVKBDWatchdogMs);
             }
+            return kIOReturnSuccess;
         } else if (p->bytes[off] == 2) {
             if (p->length < off + 3) {
                 sheng_vkbd_stats[4] = sheng_vkbd_stats[4] + 1;
-                return;
+                return kIOReturnBadArgument;
             }
             const uint16_t usage = static_cast<uint16_t>(p->bytes[off + 1] | (p->bytes[off + 2] << 8));
-            if (!usage) return;
+            if (!usage) {
+                sheng_vkbd_stats[4] = sheng_vkbd_stats[4] + 1;
+                return kIOReturnBadArgument;
+            }
+            const IOReturn kr = emitConsumer(usage);
+            if (kr != kIOReturnSuccess) return kr;
             consumerUsage = usage;
             consumerDown = true;
-            emitConsumer(usage);
             if (consumerReleaseTimer) {
                 consumerReleaseTimer->cancelTimeout();
                 consumerReleaseTimer->setTimeoutMS(20);
             }
+            return kIOReturnSuccess;
         } else if (p->bytes[off] == 3) {
             if (consumerReleaseTimer) consumerReleaseTimer->cancelTimeout();
-            releaseAllKeys();
+            return releaseAllKeys();
         }
+        sheng_vkbd_stats[4] = sheng_vkbd_stats[4] + 1;
+        return kIOReturnBadArgument;
     }
 
     static IOReturn applyFeatureAction(OSObject *owner, void *a0, void *, void *, void *) {
         ShengVkbdDevice *self = OSDynamicCast(ShengVkbdDevice, owner);
         if (!self) return kIOReturnBadArgument;
-        self->applyFeatureOnGate(reinterpret_cast<const FeaturePacket *>(a0));
-        return kIOReturnSuccess;
+        return self->applyFeatureOnGate(reinterpret_cast<const FeaturePacket *>(a0));
     }
 
     static IOReturn stopOnGate(OSObject *owner, void *, void *, void *, void *) {
@@ -250,13 +272,41 @@ public:
     using IOHIDDevice::setReport;
     using IOHIDDevice::newUserClient;
 
+    static bool verifyRootOwnedVnode(const char *path, enum vtype expectedType, vnode_t matchVp) {
+        vfs_context_t ctx = vfs_context_kernel();
+        vnode_t vp = NULLVP;
+        if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW_ANY, &vp, ctx) != 0 || !vp) return false;
+        bool ok = false;
+        struct vnode_attr va;
+        VATTR_INIT(&va);
+        VATTR_WANTED(&va, va_uid);
+        VATTR_WANTED(&va, va_mode);
+        if ((matchVp == NULLVP || vp == matchVp) &&
+            vnode_vtype(vp) == expectedType &&
+            vnode_getattr(vp, &va, ctx) == 0 &&
+            VATTR_IS_SUPPORTED(&va, va_uid) && VATTR_IS_SUPPORTED(&va, va_mode) &&
+            va.va_uid == 0 && (va.va_mode & 0022) == 0) {
+            ok = true;
+        }
+        vnode_put(vp);
+        return ok;
+    }
+
     static bool isAuthorizedCaller(task_t task, void *securityID) {
         if (!task || !securityID) return false;
         if (task == kernel_task) return true;
-        if (kauth_getuid() == 0 ||
-            IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess) {
-            return true;
-        }
+        proc_t p = reinterpret_cast<proc_t>(get_bsdtask_info(task));
+        if (!p) return false;
+
+        // Allow root (LoginWindow LaunchAgent / explicit root probes); do NOT blindly allow
+        // non-root admin group processes without verifying the trusted ShengTabletUI binary.
+        kauth_cred_t cred = kauth_cred_proc_ref(p);
+        if (!cred) return false;
+        const bool isRoot = (kauth_cred_getuid(cred) == 0);
+        kauth_cred_unref(&cred);
+        if (isRoot) return true;
+
+        // Non-root callers must belong to the active local console GUI session.
         if (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeLocalUser) != kIOReturnSuccess) {
             return false;
         }
@@ -267,7 +317,31 @@ public:
         OSObject *ent = IOUserClient::copyClientEntitlement(task, "org.unixnu.sheng.vkbd");
         const bool entitled = (ent == kOSBooleanTrue);
         OSSafeReleaseNULL(ent);
-        return entitled;
+        if (!entitled) return false;
+
+        // Require intact code signature (CS_VALID) and reject debugged/injected processes (CS_DEBUGGED).
+        static constexpr uint64_t kCsValid = 0x00000001ull;
+        static constexpr uint64_t kCsDebugged = 0x10000000ull;
+        uint64_t csflags = 0;
+        if (proc_csflags(p, &csflags) != 0 ||
+            (csflags & kCsValid) == 0 || (csflags & kCsDebugged) != 0) {
+            return false;
+        }
+
+        // Bind trust to the exact root-owned, non-user-writable installed ShengTabletUI executable vnode.
+        vnode_t execVp = proc_getexecutablevnode(p);
+        if (!execVp) return false;
+        static const char kTrustedApp[] VKBD_CONST = "/Applications/ShengTabletUI.app";
+        static const char kTrustedContents[] VKBD_CONST = "/Applications/ShengTabletUI.app/Contents";
+        static const char kTrustedMacOS[] VKBD_CONST = "/Applications/ShengTabletUI.app/Contents/MacOS";
+        static const char kTrustedBin[] VKBD_CONST = "/Applications/ShengTabletUI.app/Contents/MacOS/ShengTabletUI";
+        const bool trusted =
+            verifyRootOwnedVnode(kTrustedApp, VDIR, NULLVP) &&
+            verifyRootOwnedVnode(kTrustedContents, VDIR, NULLVP) &&
+            verifyRootOwnedVnode(kTrustedMacOS, VDIR, NULLVP) &&
+            verifyRootOwnedVnode(kTrustedBin, VREG, execVp);
+        vnode_put(execVp);
+        return trusted;
     }
 
     // Non-virtual: does not alter the vtable layout.

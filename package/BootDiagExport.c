@@ -1501,7 +1501,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_p1disp01, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLF
 
 static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  enum { DispDiagCap = 8192 };
+  enum { DispDiagCap = 16384 };
   char *text = IOMallocData(DispDiagCap);
   uint64_t *dobs = IOMallocData(40 * sizeof(uint64_t));
   if (!text || !dobs) {

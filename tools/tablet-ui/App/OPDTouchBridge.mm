@@ -123,7 +123,30 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
     int32_t _extKbdCount;
     NSMutableSet<NSValue *> *_liveHidDevices; // CFRetain'd IOHIDDeviceRefs tracked by _hidMgr callbacks
 
+    // Atomic snapshots published exclusively from _txQueue for lock-free main-thread readers.
+    volatile uint32_t _snapStarted;
+    volatile uint32_t _snapUseKernelVkbd;
+    volatile uint32_t _snapKernelConnected;
+    volatile uint32_t _snapUseIOHID;
+    volatile uint32_t _snapLastSendOk;
+
     NSString *_lastStatusMessage;
+}
+
+- (void)publishSnapshotsOnQueue {
+    __atomic_store_n(&_snapStarted, _started ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&_snapUseKernelVkbd, _useKernelVkbd ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&_snapKernelConnected, (_useKernelVkbd && _kbdHidDev != NULL) ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&_snapUseIOHID, _useIOHID ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+- (void)publishStatusFromQueue:(NSString *)msg {
+    NSString *copy = [msg copy];
+    if ([NSThread isMainThread]) {
+        _lastStatusMessage = copy;
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{ self->_lastStatusMessage = copy; });
+    }
 }
 
 - (instancetype)init {
@@ -139,7 +162,7 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
 }
 
 - (uint32_t)mode { return 1; }
-- (BOOL)hidConnected { return _started; }
+- (BOOL)hidConnected { return __atomic_load_n(&_snapStarted, __ATOMIC_ACQUIRE) != 0u; }
 
 - (NSString *)currentBackendSetting {
     NSString *s = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefBackend];
@@ -152,15 +175,21 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
 }
 
 - (NSString *)activeBackendDescription {
-    if (_useKernelVkbd) return _kbdHidDev ? @"内核 HID (ShengVkbd)" : @"内核 HID 未连接";
-    if (_useIOHID) return @"IOHIDUserDevice 虚拟键盘";
-    if (_started) return @"CGEvent 合成事件";
+    if (__atomic_load_n(&_snapUseKernelVkbd, __ATOMIC_ACQUIRE) != 0u) {
+        return (__atomic_load_n(&_snapKernelConnected, __ATOMIC_ACQUIRE) != 0u) ? @"内核 HID (ShengVkbd)" : @"内核 HID 未连接";
+    }
+    if (__atomic_load_n(&_snapUseIOHID, __ATOMIC_ACQUIRE) != 0u) return @"IOHIDUserDevice 虚拟键盘";
+    if (__atomic_load_n(&_snapStarted, __ATOMIC_ACQUIRE) != 0u) return @"CGEvent 合成事件";
     return @"未启动";
 }
 
-- (BOOL)usingIOHIDUserDevice { return _useIOHID; }
-- (BOOL)usingKernelVkbdBackend { return _useKernelVkbd; }
-- (BOOL)usingCGEventBackend { return _started && !_useIOHID && !_useKernelVkbd; }
+- (BOOL)usingIOHIDUserDevice { return __atomic_load_n(&_snapUseIOHID, __ATOMIC_ACQUIRE) != 0u; }
+- (BOOL)usingKernelVkbdBackend { return __atomic_load_n(&_snapUseKernelVkbd, __ATOMIC_ACQUIRE) != 0u; }
+- (BOOL)usingCGEventBackend {
+    return __atomic_load_n(&_snapStarted, __ATOMIC_ACQUIRE) != 0u &&
+           __atomic_load_n(&_snapUseIOHID, __ATOMIC_ACQUIRE) == 0u &&
+           __atomic_load_n(&_snapUseKernelVkbd, __ATOMIC_ACQUIRE) == 0u;
+}
 
 - (void)setActiveBackendDescription:(NSString *)s { /* read-only facade */ }
 - (void)setUsingIOHIDUserDevice:(BOOL)v {}
@@ -169,55 +198,80 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
 - (void)setLastStatusMessage:(NSString *)s { _lastStatusMessage = [s copy]; }
 
 - (void)start {
-    if (_started) return;
-    _started = YES;
     NSString *pref = self.currentBackendSetting;
-    if ([pref isEqualToString:@"cgevent"]) {
-        _useIOHID = NO;
-        _useKernelVkbd = NO;
-        _lastStatusMessage = @"手动指定 CGEvent 后端";
-        printf("[sheng-kbd] backend=cgevent (forced)\n");
-        fflush(stdout);
-    } else if ([pref isEqualToString:@"iohid"]) {
-        _useKernelVkbd = NO;
-        _useIOHID = [self setupIOHIDUserDevice];
-        _lastStatusMessage = _useIOHID ? nil : @"已指定 iohid，但 IOHIDUserDevice 创建失败";
-        fflush(stdout);
-    } else {
-        // "vkbd" (default) or "auto": kernel ShengVkbdDevice first.
-        _useKernelVkbd = [self setupKernelVkbdDevice];
-        if (_useKernelVkbd) {
-            printf("[sheng-kbd] backend=vkbd (kernel ShengVkbdDevice ready)\n");
-        } else if ([pref isEqualToString:@"vkbd"]) {
-            _lastStatusMessage = [NSString stringWithFormat:@"%@；已回退 CGEvent", _lastStatusMessage ?: @"未找到内核 ShengVkbd"];
-            printf("[sheng-kbd] backend=cgevent (kernel vkbd failed; fallback) %s\n", _lastStatusMessage.UTF8String);
+    __block BOOL didStart = NO;
+    dispatch_sync(_txQueue, ^{
+        if (self->_started) return;
+        self->_started = YES;
+        didStart = YES;
+        if ([pref isEqualToString:@"cgevent"]) {
+            self->_useIOHID = NO;
+            self->_useKernelVkbd = NO;
+            [self publishStatusFromQueue:@"手动指定 CGEvent 后端"];
+            printf("[sheng-kbd] backend=cgevent (forced)\n");
+            fflush(stdout);
+        } else if ([pref isEqualToString:@"iohid"]) {
+            self->_useKernelVkbd = NO;
+            self->_useIOHID = [self setupIOHIDUserDevice];
+            [self publishStatusFromQueue:(self->_useIOHID ? nil : @"已指定 iohid，但 IOHIDUserDevice 创建失败")];
+            fflush(stdout);
         } else {
-            _useIOHID = [self setupIOHIDUserDevice];
-            _lastStatusMessage = _useIOHID ? nil : [NSString stringWithFormat:@"%@；IOHIDUserDevice 也不可用，回退 CGEvent", _lastStatusMessage ?: @"内核 vkbd 连接失败"];
+            // "vkbd" (default) or "auto": kernel ShengVkbdDevice first.
+            NSString *vkbdDiag = nil;
+            self->_useKernelVkbd = [self setupKernelVkbdDeviceOnQueue:&vkbdDiag];
+            if (self->_useKernelVkbd) {
+                [self publishStatusFromQueue:vkbdDiag];
+                printf("[sheng-kbd] backend=vkbd (kernel ShengVkbdDevice ready)\n");
+            } else if ([pref isEqualToString:@"vkbd"]) {
+                NSString *msg = [NSString stringWithFormat:@"%@；已回退 CGEvent", vkbdDiag ?: @"未找到内核 ShengVkbd"];
+                [self publishStatusFromQueue:msg];
+                printf("[sheng-kbd] backend=cgevent (kernel vkbd failed; fallback) %s\n", msg.UTF8String);
+            } else {
+                self->_useIOHID = [self setupIOHIDUserDevice];
+                NSString *msg = self->_useIOHID ? nil : [NSString stringWithFormat:@"%@；IOHIDUserDevice 也不可用，回退 CGEvent", vkbdDiag ?: @"内核 vkbd 连接失败"];
+                [self publishStatusFromQueue:msg];
+            }
+            fflush(stdout);
         }
-        fflush(stdout);
+        [self publishSnapshotsOnQueue];
+    });
+    if (didStart) {
+        [self startExternalKeyboardMonitor];
     }
-    [self startExternalKeyboardMonitor];
 }
 
 - (void)stop {
     [self stopExternalKeyboardMonitor];
-    [self clearAllKeysSync];
-    dispatch_sync(_txQueue, ^{});
-    if (_vkDev) {
-        if (_vkNeedsCancel) IOHIDUserDeviceCancel(_vkDev);
-        CFRelease(_vkDev);
-        _vkDev = NULL;
-    }
-    _vkNeedsCancel = NO;
-    _useIOHID = NO;
-    if (_kbdHidDev) {
-        IOHIDDeviceClose(_kbdHidDev, kIOHIDOptionsTypeNone);
-        CFRelease(_kbdHidDev);
-        _kbdHidDev = NULL;
-    }
-    _useKernelVkbd = NO;
-    _started = NO;
+    dispatch_sync(_txQueue, ^{
+        self->_curMods = 0;
+        memset(self->_curKeys, 0, 6);
+        ++self->_keyGen;
+        if (self->_useKernelVkbd && self->_kbdHidDev) {
+            uint8_t pkt[12] = {7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            (void)[self sendFeature7OnQueue:[NSData dataWithBytes:pkt length:sizeof(pkt)]];
+        } else if (self->_useIOHID && self->_vkDev) {
+            const uint8_t zeroKeys[6] = {0, 0, 0, 0, 0, 0};
+            (void)[self sendReport9IOHIDWithMods:0 keys:zeroKeys];
+        } else if (self->_started) {
+            const uint8_t zeroKeys[6] = {0, 0, 0, 0, 0, 0};
+            (void)[self sendCGEventWithMods:0 keys:zeroKeys count:0];
+        }
+        if (self->_vkDev) {
+            if (self->_vkNeedsCancel) IOHIDUserDeviceCancel(self->_vkDev);
+            CFRelease(self->_vkDev);
+            self->_vkDev = NULL;
+        }
+        self->_vkNeedsCancel = NO;
+        self->_useIOHID = NO;
+        if (self->_kbdHidDev) {
+            IOHIDDeviceClose(self->_kbdHidDev, kIOHIDOptionsTypeNone);
+            CFRelease(self->_kbdHidDev);
+            self->_kbdHidDev = NULL;
+        }
+        self->_useKernelVkbd = NO;
+        self->_started = NO;
+        [self publishSnapshotsOnQueue];
+    });
 }
 
 - (BOOL)setBackendSetting:(NSString *)backend {
@@ -232,24 +286,33 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
 - (void)refreshNow {
     _builtinDisplayID = shengResolveBuiltinDisplayIDObjC();
     NSString *pref = self.currentBackendSetting;
-    if (_started && !_useKernelVkbd && ![pref isEqualToString:@"cgevent"]) {
-        if ([self setupKernelVkbdDevice]) {
-            if (_useIOHID && _vkDev) {
-                if (_vkNeedsCancel) IOHIDUserDeviceCancel(_vkDev);
-                CFRelease(_vkDev);
-                _vkDev = NULL;
+    dispatch_async(_txQueue, ^{
+        if (self->_started && !self->_useKernelVkbd && ![pref isEqualToString:@"cgevent"]) {
+            NSString *vkbdDiag = nil;
+            if ([self setupKernelVkbdDeviceOnQueue:&vkbdDiag]) {
+                if (self->_useIOHID && self->_vkDev) {
+                    if (self->_vkNeedsCancel) IOHIDUserDeviceCancel(self->_vkDev);
+                    CFRelease(self->_vkDev);
+                    self->_vkDev = NULL;
+                }
+                self->_vkNeedsCancel = NO;
+                self->_useIOHID = NO;
+                self->_useKernelVkbd = YES;
+                [self publishStatusFromQueue:vkbdDiag];
+                [self publishSnapshotsOnQueue];
+                printf("[sheng-kbd] switched to kernel vkbd on refresh\n");
+            } else if (vkbdDiag) {
+                [self publishStatusFromQueue:vkbdDiag];
             }
-            _useIOHID = NO;
-            _useKernelVkbd = YES;
-            printf("[sheng-kbd] switched to kernel vkbd on refresh\n");
         }
-    }
+    });
     [self updateExternalKeyboardCount];
 }
 
 #pragma mark - Route B1 kernel ShengVkbdDevice (Feature Report 7)
 
-- (BOOL)setupKernelVkbdDevice {
+// Must only be called on _txQueue.
+- (BOOL)setupKernelVkbdDeviceOnQueue:(NSString **)outDiag {
     if (_kbdHidDev) {
         IOHIDDeviceClose(_kbdHidDev, kIOHIDOptionsTypeNone);
         CFRelease(_kbdHidDev);
@@ -332,7 +395,7 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
             NSString *msg = [NSString stringWithFormat:@"内核键盘已连接（open=0x%x setReport=0x%x）", orc, pkr];
             if (pkr == kIOReturnSuccess) {
                 _kbdHidDev = (IOHIDDeviceRef)CFRetain(dev); // keep open device reference
-                _lastStatusMessage = msg;
+                if (outDiag) *outDiag = msg;
                 printf("[sheng-kbd] %s\n", msg.UTF8String);
                 fflush(stdout);
                 return YES;
@@ -345,8 +408,9 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
         }
     }
 
-    _lastStatusMessage = [NSString stringWithFormat:@"内核键盘连接失败 lastOpen=0x%x (%@)", lastOpen, diag];
-    printf("[sheng-kbd] setupKernelVkbdDevice failed: %s\n", _lastStatusMessage.UTF8String);
+    NSString *failMsg = [NSString stringWithFormat:@"内核键盘连接失败 lastOpen=0x%x (%@)", lastOpen, diag];
+    if (outDiag) *outDiag = failMsg;
+    printf("[sheng-kbd] setupKernelVkbdDeviceOnQueue failed: %s\n", failMsg.UTF8String);
     fflush(stdout);
     return NO;
 }
@@ -360,9 +424,18 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
     nowMs = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
     if (nowMs - _lastVkbdRetryMs < 2000ULL) return;
     _lastVkbdRetryMs = nowMs;
-    if ([self setupKernelVkbdDevice]) {
+    NSString *vkbdDiag = nil;
+    if ([self setupKernelVkbdDeviceOnQueue:&vkbdDiag]) {
+        if (_useIOHID && _vkDev) {
+            if (_vkNeedsCancel) IOHIDUserDeviceCancel(_vkDev);
+            CFRelease(_vkDev);
+            _vkDev = NULL;
+        }
+        _vkNeedsCancel = NO;
         _useKernelVkbd = YES;
         _useIOHID = NO;
+        [self publishStatusFromQueue:vkbdDiag];
+        [self publishSnapshotsOnQueue];
     }
 }
 
@@ -381,12 +454,13 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
         NSString *msg = [NSString stringWithFormat:@"ShengVkbd 发送失败 kr=0x%x（点“重新检测”或稍后自动重连）", kr];
         printf("[sheng-kbd] %s\n", msg.UTF8String);
         fflush(stdout);
-        dispatch_async(dispatch_get_main_queue(), ^{ self->_lastStatusMessage = msg; });
+        [self publishStatusFromQueue:msg];
         if (kr == kIOReturnNotOpen || kr == kIOReturnOffline || kr == kIOReturnNoDevice) {
             IOHIDDeviceClose(_kbdHidDev, kIOHIDOptionsTypeNone);
             CFRelease(_kbdHidDev);
             _kbdHidDev = NULL;
             _useKernelVkbd = NO;
+            [self publishSnapshotsOnQueue];
         }
         return NO;
     }
@@ -487,56 +561,62 @@ static inline void pushUnique(uint8_t *arr, uint32_t *count, uint8_t usage) {
 }
 
 - (BOOL)sendKeyStateMods:(uint8_t)mods keys:(const uint8_t *)keys count:(uint32_t)count {
-    if (!_started) [self start];
+    if (__atomic_load_n(&_snapStarted, __ATOMIC_ACQUIRE) == 0u) [self start];
     uint8_t nextMods = mods;
     uint8_t nextKeys[6] = {0};
     uint32_t n = 0;
     if (keys && count > 0) {
         for (uint32_t i = 0; i < count; i++) pushUnique(nextKeys, &n, keys[i]);
     }
-    memcpy(_curKeys, nextKeys, 6);
-    _curMods = nextMods;
-    uint32_t gen = ++_keyGen;
     NSData *nextKeysData = [NSData dataWithBytes:nextKeys length:sizeof(nextKeys)];
     const uint8_t capturedMods = nextMods;
     const uint32_t capturedCount = n;
 
     dispatch_async(_txQueue, ^{
+        if (!self->_started) return;
+        const uint8_t *kp = (const uint8_t *)nextKeysData.bytes;
+        memcpy(self->_curKeys, kp, 6);
+        self->_curMods = capturedMods;
+        const uint32_t gen = ++self->_keyGen;
         if (!self->_useKernelVkbd && ![self.currentBackendSetting isEqualToString:@"cgevent"]) {
             [self tryAutoReconnectKernelVkbdOnQueue];
         }
-        const uint8_t *kp = (const uint8_t *)nextKeysData.bytes;
         BOOL ok = NO;
         if (self->_useKernelVkbd) {
-            uint8_t pkt[12] = {7, 1, capturedMods, kp[0], kp[1], kp[2], kp[3], kp[4], kp[5], 0, 0};
+            uint8_t pkt[12] = {7, 1, capturedMods, kp[0], kp[1], kp[2], kp[3], kp[4], kp[5], 0, 0, 0};
             ok = [self sendFeature7OnQueue:[NSData dataWithBytes:pkt length:sizeof(pkt)]];
         } else if (self->_useIOHID) {
             ok = [self sendReport9IOHIDWithMods:capturedMods keys:kp];
         } else {
             ok = [self sendCGEventWithMods:capturedMods keys:kp count:capturedCount];
         }
+        __atomic_store_n(&self->_snapLastSendOk, ok ? 1u : 0u, __ATOMIC_RELEASE);
+        if (!ok) {
+            memset(self->_curKeys, 0, 6);
+            self->_curMods = 0;
+            return;
+        }
         // 3s stuck-key safety watchdog (mirrors OPPO kernel watchdog, in userspace).
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), self->_txQueue, ^{
+            if (!self->_started) return;
             BOOL anyDown = (self->_curMods != 0);
             for (int i = 0; i < 6; i++) anyDown = anyDown || (self->_curKeys[i] != 0);
             if (gen == self->_keyGen && anyDown) {
                 memset(self->_curKeys, 0, 6);
                 self->_curMods = 0;
                 const uint8_t zeroKeys[6] = {0, 0, 0, 0, 0, 0};
-                NSData *zeroData = [NSData dataWithBytes:zeroKeys length:6];
                 if (self->_useKernelVkbd) {
                     uint8_t pkt[12] = {7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-                    [self sendFeature7OnQueue:[NSData dataWithBytes:pkt length:sizeof(pkt)]];
+                    (void)[self sendFeature7OnQueue:[NSData dataWithBytes:pkt length:sizeof(pkt)]];
                 } else if (self->_useIOHID) {
-                    [self sendReport9IOHIDWithMods:0 keys:(const uint8_t *)zeroData.bytes];
+                    (void)[self sendReport9IOHIDWithMods:0 keys:zeroKeys];
                 } else {
-                    (void)[self sendCGEventWithMods:0 keys:(const uint8_t *)zeroData.bytes count:0];
+                    (void)[self sendCGEventWithMods:0 keys:zeroKeys count:0];
                 }
             }
         });
-        (void)ok;
     });
-    return YES;
+    return __atomic_load_n(&_snapStarted, __ATOMIC_ACQUIRE) != 0u;
 }
 
 - (BOOL)sendReport9IOHIDWithMods:(uint8_t)mods keys:(const uint8_t *)keys {
@@ -545,7 +625,7 @@ static inline void pushUnique(uint8_t *arr, uint32_t *count, uint8_t usage) {
     IOReturn kr = IOHIDUserDeviceHandleReportWithTimeStamp(_vkDev, mach_absolute_time(), report, sizeof(report));
     if (kr != kIOReturnSuccess) {
         NSString *msg = [NSString stringWithFormat:@"IOHIDUserDeviceHandleReport kr=0x%x", kr];
-        dispatch_async(dispatch_get_main_queue(), ^{ self.lastStatusMessage = msg; });
+        [self publishStatusFromQueue:msg];
         printf("[sheng-kbd] %s\n", msg.UTF8String);
         fflush(stdout);
         return NO;
@@ -554,43 +634,48 @@ static inline void pushUnique(uint8_t *arr, uint32_t *count, uint8_t usage) {
 }
 
 - (BOOL)sendConsumerTap:(uint16_t)usage {
-    if (!_started) [self start];
+    if (__atomic_load_n(&_snapStarted, __ATOMIC_ACQUIRE) == 0u) [self start];
     dispatch_async(_txQueue, ^{
+        if (!self->_started) return;
+        BOOL ok = NO;
         if (self->_useKernelVkbd) {
             uint8_t pkt[12] = {7, 2, (uint8_t)(usage & 0xff), (uint8_t)(usage >> 8), 0, 0, 0, 0, 0, 0, 0, 0};
-            [self sendFeature7OnQueue:[NSData dataWithBytes:pkt length:sizeof(pkt)]];
-            return;
-        }
-        if (self->_useIOHID && self->_vkDev) {
+            ok = [self sendFeature7OnQueue:[NSData dataWithBytes:pkt length:sizeof(pkt)]];
+        } else if (self->_useIOHID && self->_vkDev) {
             uint8_t down[3] = {2, (uint8_t)(usage & 0xFF), (uint8_t)(usage >> 8)};
             uint8_t up[3]   = {2, 0, 0};
-            IOHIDUserDeviceHandleReportWithTimeStamp(self->_vkDev, mach_absolute_time(), down, sizeof(down));
+            IOReturn k1 = IOHIDUserDeviceHandleReportWithTimeStamp(self->_vkDev, mach_absolute_time(), down, sizeof(down));
             usleep(40000);
-            IOHIDUserDeviceHandleReportWithTimeStamp(self->_vkDev, mach_absolute_time(), up, sizeof(up));
-            return;
+            IOReturn k2 = IOHIDUserDeviceHandleReportWithTimeStamp(self->_vkDev, mach_absolute_time(), up, sizeof(up));
+            ok = (k1 == kIOReturnSuccess && k2 == kIOReturnSuccess);
+        } else {
+            [self postConsumerViaCGEvent:usage];
+            ok = YES;
         }
-        [self postConsumerViaCGEvent:usage];
+        __atomic_store_n(&self->_snapLastSendOk, ok ? 1u : 0u, __ATOMIC_RELEASE);
     });
-    return YES;
+    return __atomic_load_n(&_snapStarted, __ATOMIC_ACQUIRE) != 0u;
 }
 
 - (BOOL)clearAllKeys {
-    _curMods = 0;
-    memset(_curKeys, 0, 6);
-    ++_keyGen;
-    if (!_started) return YES;
+    if (__atomic_load_n(&_snapStarted, __ATOMIC_ACQUIRE) == 0u) return YES;
     [self clearAllKeysSync];
     return YES;
 }
 
 - (void)clearAllKeysSync {
-    NSData *zeroData = [NSData dataWithBytes:"\0\0\0\0\0\0" length:6];
+    const uint8_t zeroKeys[6] = {0, 0, 0, 0, 0, 0};
+    NSData *zeroData = [NSData dataWithBytes:zeroKeys length:sizeof(zeroKeys)];
     dispatch_async(_txQueue, ^{
+        self->_curMods = 0;
+        memset(self->_curKeys, 0, 6);
+        ++self->_keyGen;
+        if (!self->_started) return;
         if (self->_useKernelVkbd) {
             uint8_t pkt[12] = {7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-            [self sendFeature7OnQueue:[NSData dataWithBytes:pkt length:sizeof(pkt)]];
+            (void)[self sendFeature7OnQueue:[NSData dataWithBytes:pkt length:sizeof(pkt)]];
         } else if (self->_useIOHID) {
-            [self sendReport9IOHIDWithMods:0 keys:(const uint8_t *)zeroData.bytes];
+            (void)[self sendReport9IOHIDWithMods:0 keys:(const uint8_t *)zeroData.bytes];
         } else {
             (void)[self sendCGEventWithMods:0 keys:(const uint8_t *)zeroData.bytes count:0];
         }

@@ -42,8 +42,13 @@ extern "C" {
 #define QSH_MAX_SENSOR_VALUES           8u
 
 /* Auto-brightness curve bounds matching AppleARMBacklight.cpp (sheng minimum DBV 100) */
-#define SHENG_ALS_MIN_MILLINITS         1355u       /* kMacMarketingTable[0] = 0x00015ae1 */
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#define SHENG_ALS_MIN_MILLINITS         2439u       /* macOS 900-nit scale: DBV 100 -> 2.439 nits */
+#define SHENG_ALS_MAX_NITS              900u
+#else
+#define SHENG_ALS_MIN_MILLINITS         1355u       /* iPadOS 500-nit scale: kMacMarketingTable[0] = 0x00015ae1 */
 #define SHENG_ALS_MAX_NITS              500u
+#endif
 #define SHENG_ALS_MAX_MILLILUX          100000000u  /* 100,000 lux */
 #define SHENG_ALS_OVERRIDE_PAUSE_MS     300000u     /* 5 min pause after manual slider change */
 
@@ -321,6 +326,8 @@ static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, Qs
     qshpb_reader r;
     qshpb_reader_init(&r, pb, pb_len);
     uint32_t f = 0, w = 0;
+    uint64_t best_std_ts = 0u;
+    uint8_t have_std_ts = 0u;
     int rc;
     while ((rc = qshpb_next_field(&r, &f, &w)) == QSHPB_OK) {
         if (f == 1u && w == QSHPB_WT_LEN) {
@@ -331,11 +338,16 @@ static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, Qs
             qshpb_reader ev;
             if (qshpb_get_submsg(&r, w, &ev) != QSHPB_OK) return -1;
             uint32_t ef = 0, ew = 0, msg_id = 0;
+            uint64_t ev_ts = 0u;
+            uint8_t ev_has_ts = 0u;
             const uint8_t *pay = NULL;
             size_t plen = 0;
             while ((rc = qshpb_next_field(&ev, &ef, &ew)) == QSHPB_OK) {
                 if (ef == 1u && ew == QSHPB_WT_I32) {
                     if (qshpb_get_fixed32(&ev, ew, &msg_id) != QSHPB_OK) return -1;
+                } else if (ef == 2u && ew == QSHPB_WT_I64) {
+                    if (qshpb_get_fixed64(&ev, ew, &ev_ts) != QSHPB_OK) return -1;
+                    ev_has_ts = 1u;
                 } else if (ef == 3u && ew == QSHPB_WT_LEN) {
                     if (qshpb_get_bytes(&ev, ew, &pay, &plen) != QSHPB_OK) return -1;
                 } else {
@@ -397,9 +409,11 @@ static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, Qs
                 }
                 if (rc != QSHPB_END) return -1;
             } else if (msg_id == QSH_MSGID_STD_SENSOR_EVENT && pay && plen > 0u) {
-                out->standard_payload_len = (uint32_t)plen;
-                const size_t raw_cpy = plen < sizeof(out->standard_payload) ? plen : sizeof(out->standard_payload);
-                for (size_t k = 0; k < raw_cpy; k++) out->standard_payload[k] = pay[k];
+                uint32_t ev_bits[QSH_MAX_SENSOR_VALUES];
+                uint32_t ev_data_count = 0u;
+                uint32_t ev_acc = 0u;
+                uint8_t ev_has_data = 0u;
+                for (size_t k = 0; k < QSH_MAX_SENSOR_VALUES; k++) ev_bits[k] = 0u;
                 qshpb_reader dr;
                 qshpb_reader_init(&dr, pay, plen);
                 uint32_t df = 0, dw = 0;
@@ -410,24 +424,43 @@ static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, Qs
                         if (qshpb_get_bytes(&dr, dw, &fp, &flen) != QSHPB_OK) return -1;
                         if (flen % 4u != 0u) return -1;
                         size_t cnt = flen / 4u;
-                        for (size_t k = 0; k < cnt && out->data_count < QSH_MAX_SENSOR_VALUES; k++) {
-                            out->data_bits[out->data_count++] = qsh_rd32(fp + k * 4u);
+                        for (size_t k = 0; k < cnt && ev_data_count < QSH_MAX_SENSOR_VALUES; k++) {
+                            ev_bits[ev_data_count++] = qsh_rd32(fp + k * 4u);
                         }
-                        out->has_sensor_data = 1;
+                        ev_has_data = 1u;
                     } else if (df == 1u && dw == QSHPB_WT_I32) {
                         uint32_t bits = 0;
                         if (qshpb_get_fixed32(&dr, dw, &bits) != QSHPB_OK) return -1;
-                        if (out->data_count < QSH_MAX_SENSOR_VALUES) out->data_bits[out->data_count++] = bits;
-                        out->has_sensor_data = 1;
+                        if (ev_data_count < QSH_MAX_SENSOR_VALUES) ev_bits[ev_data_count++] = bits;
+                        ev_has_data = 1u;
                     } else if (df == 2u && dw == QSHPB_WT_VARINT) {
                         uint64_t st = 0;
                         if (qshpb_get_uint64(&dr, dw, &st) != QSHPB_OK) return -1;
-                        out->accuracy = (uint32_t)st;
+                        ev_acc = (uint32_t)st;
                     } else {
                         if (qshpb_skip(&dr, dw) != QSHPB_OK) return -1;
                     }
                 }
                 if (rc != QSHPB_END) return -1;
+                if (ev_has_data) {
+                    const int take = !out->has_sensor_data ||
+                                     (!have_std_ts && !ev_has_ts) ||
+                                     (ev_has_ts && (!have_std_ts || ev_ts >= best_std_ts));
+                    if (take) {
+                        out->has_sensor_data = 1u;
+                        out->data_count = ev_data_count;
+                        for (size_t k = 0; k < QSH_MAX_SENSOR_VALUES; k++) out->data_bits[k] = ev_bits[k];
+                        out->accuracy = ev_acc;
+                        out->standard_payload_len = (uint32_t)plen;
+                        const size_t raw_cpy = plen < sizeof(out->standard_payload) ? plen : sizeof(out->standard_payload);
+                        for (size_t k = 0; k < raw_cpy; k++) out->standard_payload[k] = pay[k];
+                        for (size_t k = raw_cpy; k < sizeof(out->standard_payload); k++) out->standard_payload[k] = 0u;
+                        if (ev_has_ts) {
+                            best_std_ts = ev_ts;
+                            have_std_ts = 1u;
+                        }
+                    }
+                }
             }
         } else {
             if (qshpb_skip(&r, w) != QSHPB_OK) return -1;
@@ -465,9 +498,20 @@ static inline uint32_t sheng_als_clamp_mnits(int64_t v)
     return (uint32_t)v;
 }
 
-/* Piecewise curve matching sheng panel range [1.355..500] nits across indoor/outdoor lux. */
+/* Piecewise curve matching sheng panel range across indoor/outdoor lux. */
 static inline uint32_t sheng_als_curve_mnits(uint32_t mlux)
 {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    static const struct { uint32_t mlux; uint32_t mnits; } kAnchors[] = {
+        {       0u, SHENG_ALS_MIN_MILLINITS },
+        {   10000u,  54000u },  /*    10 lux ->  54 nits */
+        {   50000u, 144000u },  /*    50 lux -> 144 nits */
+        {  150000u, 252000u },  /*   150 lux -> 252 nits */
+        {  500000u, 432000u },  /*   500 lux -> 432 nits */
+        { 2000000u, 648000u },  /*  2000 lux -> 648 nits */
+        {10000000u, 900000u },  /* 10000 lux -> 900 nits */
+    };
+#else
     static const struct { uint32_t mlux; uint32_t mnits; } kAnchors[] = {
         {       0u, SHENG_ALS_MIN_MILLINITS },
         {   10000u,  30000u },  /*    10 lux ->  30 nits */
@@ -477,6 +521,7 @@ static inline uint32_t sheng_als_curve_mnits(uint32_t mlux)
         { 2000000u, 360000u },  /*  2000 lux -> 360 nits */
         {10000000u, 500000u },  /* 10000 lux -> 500 nits */
     };
+#endif
     const unsigned n = (unsigned)(sizeof(kAnchors) / sizeof(kAnchors[0]));
     if (mlux <= kAnchors[0].mlux) return kAnchors[0].mnits;
     for (unsigned i = 1; i < n; ++i) {

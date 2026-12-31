@@ -9,10 +9,13 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / 'kits/sheng' if (ROOT / 'kits/sheng').is_dir() else ROOT / 'package'
 SOURCES = ['tests/qsh_als_host.c', 'ShengAls.c', 'QcomQrtr.c']
 
-with tempfile.TemporaryDirectory() as tmp:
-    exe = Path(tmp) / 'qsh-als-host'
-    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined',
-                    '-I', str(PACKAGE), *[str(PACKAGE / s) for s in SOURCES], '-o', str(exe)], check=True)
-    out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip()
-print(out)
-sys.exit(0 if out.startswith('PASS') else 1)
+with tempfile.TemporaryDirectory(prefix='qsh-als-') as tmp:
+    for label, extra in (('ipados-500nit', []), ('macos-900nit', ['-DXNU_TARGET_OS_OSX=1'])):
+        exe = Path(tmp) / f'qsh-als-host-{label}'
+        subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined',
+                        *extra, '-I', str(PACKAGE), *[str(PACKAGE / s) for s in SOURCES], '-o', str(exe)], check=True)
+        out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip()
+        print(f'{label}: {out}')
+        if not out.startswith('PASS'):
+            sys.exit(1)
+sys.exit(0)

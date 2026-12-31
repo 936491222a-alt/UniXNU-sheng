@@ -48,6 +48,7 @@ static unsigned gHidReports;
 static uint32_t gLastHidMlux;
 static unsigned gHidCctReports;
 static uint32_t gLastHidKelvin;
+static unsigned gHidInvalidates;
 
 int sheng_als_hid_active(void) { return gHidActive; }
 
@@ -55,6 +56,11 @@ void sheng_als_hid_report_lux(uint32_t mlux)
 {
     gHidReports++;
     gLastHidMlux = mlux;
+}
+
+void sheng_als_hid_invalidate(void)
+{
+    gHidInvalidates++;
 }
 
 void sheng_als_hid_report_cct(uint32_t kelvin)
@@ -327,12 +333,13 @@ static void test_controller_behavior(void)
     const uint32_t pts[] = {0u, 1000u, 10000u, 50000u, 150000u, 500000u, 2000000u, 10000000u, 50000000u};
     for (unsigned i = 0; i < sizeof(pts)/sizeof(pts[0]); ++i) {
         uint32_t y = sheng_als_curve_mnits(pts[i]);
-        CHECK(y >= prev && y >= SHENG_ALS_MIN_MILLINITS && y <= 500000u);
+        CHECK(y >= prev && y >= SHENG_ALS_MIN_MILLINITS && y <= SHENG_ALS_MAX_NITS * 1000u);
         prev = y;
     }
+    CHECK(sheng_als_curve_mnits(10000000u) == SHENG_ALS_MAX_NITS * 1000u);
     int32_t out = 0;
     CHECK(sheng_als_ctrl_sample(&c, 150000u, 1000u, &out));
-    CHECK(out == (int32_t)((140000ull << 16) / 1000u));
+    CHECK(out == (int32_t)(((uint64_t)sheng_als_curve_mnits(150000u) << 16) / 1000u));
 
     /* Tiny lux jitter suppressed by hysteresis */
     CHECK(!sheng_als_ctrl_sample(&c, 155000u, 2000u, &out));
@@ -346,7 +353,7 @@ static void test_controller_behavior(void)
     (void)sheng_als_ctrl_sample(&up, 10000000u, 1000u, &out);
     (void)sheng_als_ctrl_sample(&dn, 0u, 1000u, &out);
     const uint32_t up_step = up.smoothed_mnits - SHENG_ALS_MIN_MILLINITS;
-    const uint32_t dn_step = 500000u - dn.smoothed_mnits;
+    const uint32_t dn_step = (SHENG_ALS_MAX_NITS * 1000u) - dn.smoothed_mnits;
     CHECK(up_step > dn_step * 3u);
 
     /* Manual override pauses updates for 5 minutes */
@@ -381,7 +388,8 @@ static void test_lifecycle(void)
     CHECK(gTxCount == 3u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG);
     n = build_als_event_pb(pb, sizeof pb, als, f32_bits(150.0f), 1);
     feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(native_als_stats[6] == 1 && native_als_stats[8] == 150000 && native_als_stats[10] == 140);
+    CHECK(native_als_stats[6] == 1 && native_als_stats[8] == 150000 &&
+          native_als_stats[10] == (int32_t)(sheng_als_curve_mnits(150000u) / 1000u));
     CHECK(gBlUpdates == 0u);
 
     /* Front CCT sensor: SUID lookup, enable, and Kelvin data[0] event */
@@ -412,17 +420,25 @@ static void test_lifecycle(void)
     feed_ind_pb(5u, 0x10u, pb, n);
     n = build_als_event_pb(pb, sizeof pb, als, f32_bits(500.0f), 0); /* unpacked */
     feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(gBlUpdates == 1u && gLastBlNits == (int32_t)((240000ull << 16) / 1000u));
+    CHECK(gBlUpdates == 1u && gLastBlNits == (int32_t)(((uint64_t)sheng_als_curve_mnits(500000u) << 16) / 1000u));
 
-    /* Display off suppresses backlight updates without tearing down NO_WAKEUP stream */
+    /* Display off suppresses both lux and CCT updates and invalidates cached HID state */
+    const unsigned inv_before_off = gHidInvalidates;
     sheng_als_notify_display(0);
+    CHECK(gHidInvalidates == inv_before_off + 1u);
     n = build_als_event_pb(pb, sizeof pb, als, f32_bits(10.0f), 1);
     feed_ind_pb(5u, 0x10u, pb, n);
     CHECK(gTxCount == 3u && native_als_stats[12] == 1 && gBlUpdates == 1u);
+    n = build_suid_event_pb(pb, sizeof pb, "cct_front", cct);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    const unsigned cct_before_off = gHidCctReports;
+    n = build_cct_event_pb(pb, sizeof pb, cct, f32_bits(4200.0f));
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gHidCctReports == cct_before_off && native_als_stats[12] == 2);
 
     /* Duplicate NEW_SERVER for the same node:port must not restart the stream */
     feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
-    CHECK(gTxCount == 3u && native_als_stats[1] == 6);
+    CHECK(gTxCount == 4u && native_als_stats[1] == 6);
 
     /* NaN sample increments parse errors; display-on resumes updates immediately */
     sheng_als_notify_display(1);
@@ -431,11 +447,12 @@ static void test_lifecycle(void)
     CHECK(native_als_stats[5] == 1);
     n = build_als_event_pb(pb, sizeof pb, als, f32_bits(10000.0f), 1);
     feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(gBlUpdates == 2u && gLastBlNits > (int32_t)((240000ull << 16) / 1000u));
+    CHECK(gBlUpdates == 2u && gLastBlNits > (int32_t)(((uint64_t)sheng_als_curve_mnits(500000u) << 16) / 1000u));
 
-    /* DEL_SERVER resets stage cleanly */
+    /* DEL_SERVER resets stage cleanly and invalidates cached HID samples */
+    const unsigned inv_before_del = gHidInvalidates;
     feed_ctrl(QCOM_QRTR_DEL_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
-    CHECK(native_als_stats[1] == 1 && native_als_stats[2] == -1);
+    CHECK(native_als_stats[1] == 1 && native_als_stats[2] == -1 && gHidInvalidates == inv_before_del + 1u);
 
     /* SUID_EVENT arriving while display is off must still enable ON_CHANGE_CFG (NO_WAKEUP) */
     gBootAls = 2u; gTxCount = 0; gBlUpdates = 0; gLastBlNits = 0; gNowMs = 1000u;
@@ -454,7 +471,7 @@ static void test_lifecycle(void)
     sheng_als_notify_display(1);
     n = build_als_event_pb(pb, sizeof pb, als, f32_bits(150.0f), 1);
     feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(gBlUpdates == 1u && gLastBlNits == (int32_t)((140000ull << 16) / 1000u));
+    CHECK(gBlUpdates == 1u && gLastBlNits == (int32_t)(((uint64_t)sheng_als_curve_mnits(150000u) << 16) / 1000u));
     /* macOS native CoreBrightness mode (sheng_als_hid_active == 1):
      * ShengAls forwards hardware millilux to the IOHIDEventService and never competes with
      * CoreBrightness by writing AppleARMBacklight directly. */
@@ -682,9 +699,52 @@ static void test_als_hid_core(void)
     CHECK(strcmp(u0, u2) != 0);
 }
 
+static void test_batched_std_events(void)
+{
+    /* Multi-event batch: second event has newer timestamp, distinct value and accuracy.
+     * Parser must keep data_bits, accuracy, and standard_payload coherent from that event alone. */
+    const QshSuid cct = {0x1122334455667788ull, 0x99aabbccddeeff00ull};
+    uint8_t p1[16], p2[16], pb[128];
+    qshpb_writer w1, w2, w;
+    qshpb_writer_init(&w1, p1, sizeof p1);
+    qshpb_put_fixed32(&w1, 1u, f32_bits(3500.0f));
+    qshpb_put_uint64(&w1, 2u, 1u);
+    qshpb_writer_init(&w2, p2, sizeof p2);
+    qshpb_put_fixed32(&w2, 1u, f32_bits(6500.0f));
+    qshpb_put_uint64(&w2, 2u, 3u);
+
+    size_t m = 0;
+    qshpb_writer_init(&w, pb, sizeof pb);
+    qshpb_submsg_begin(&w, 1u, &m);
+    qshpb_put_fixed64(&w, 1u, cct.low);
+    qshpb_put_fixed64(&w, 2u, cct.high);
+    qshpb_submsg_end(&w, m);
+
+    qshpb_submsg_begin(&w, 2u, &m);
+    qshpb_put_fixed32(&w, 1u, QSH_MSGID_STD_SENSOR_EVENT);
+    qshpb_put_fixed64(&w, 2u, 1000ull);
+    qshpb_put_bytes(&w, 3u, p1, w1.pos);
+    qshpb_submsg_end(&w, m);
+
+    qshpb_submsg_begin(&w, 2u, &m);
+    qshpb_put_fixed32(&w, 1u, QSH_MSGID_STD_SENSOR_EVENT);
+    qshpb_put_fixed64(&w, 2u, 2000ull);
+    qshpb_put_bytes(&w, 3u, p2, w2.pos);
+    qshpb_submsg_end(&w, m);
+    CHECK(w.err == QSHPB_OK);
+
+    QshEventParsed parsed;
+    CHECK(qsh_pb_parse_client_event(pb, w.pos, &parsed) == 0);
+    CHECK(parsed.has_sensor_data == 1u && parsed.data_count == 1u);
+    CHECK(parsed.data_bits[0] == f32_bits(6500.0f));
+    CHECK(parsed.accuracy == 3u);
+    CHECK(parsed.standard_payload_len == w2.pos && memcmp(parsed.standard_payload, p2, w2.pos) == 0);
+}
+
 int main(void)
 {
     test_pb_edge_cases();
+    test_batched_std_events();
     test_f32_to_millilux();
     test_controller_behavior();
     test_lifecycle();

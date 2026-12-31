@@ -7,7 +7,7 @@ on:
         description: UniXNU core GitHub repository (owner/repo)
         type: choice
         options: ["UniXNU/UniXNU", "936491222a-alt/UniXNU"]
-        default: "UniXNU/UniXNU"
+        default: "936491222a-alt/UniXNU"
       core_ref:
         description: UniXNU core ref (empty uses pinned configs/companion-pins.toml on tags/main, or matching branch on feature branches)
         type: string
@@ -212,6 +212,17 @@ jobs:
           ref: ${{ steps.refs.outputs.core_ref }}
           path: UniXNU
           submodules: recursive
+      - name: Verify combo core & GopFramebuffer capabilities
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          rt = Path('UniXNU/scripts/build-boot-runtime.py').read_text(encoding='utf-8')
+          assert 'def stage_addon_tools(' in rt, 'UniXNU core missing #468 stage_addon_tools hook'
+          disp = Path('UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp').read_text(encoding='utf-8')
+          for sym in ('sheng_dpu9_set_matrix', 'sheng_dpu9_get_matrix', 'setDigitalOutMode', 'hwVblankWatchdogAbs'):
+              assert sym in disp, f'GopFramebuffer missing required combo symbol: {sym}'
+          print('PASS: verified UniXNU #468 addon_tools + merged GopFramebuffer #35/#36 capabilities')
+          PY
       - name: Check out NativeMetal sources
         uses: actions/checkout@v4
         with:
