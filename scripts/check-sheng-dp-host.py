@@ -173,7 +173,7 @@ ext_src = (PACKAGE / 'ShengExternalDisplay.cpp').read_text()
 for marker in (
     'kExtSmmuSlotBase = 4',
     'kExtScratchSlot  = 7',
-    'kExtMaxPages     = 8192',
+    'kExtMaxPages     = 16384',
     'colorRemapMode = 0',
     'isMainDisplay() override { return false; }',
     'native_legacy_relbufinfo_notify_dispatch',
@@ -210,6 +210,8 @@ for marker in (
     'sheng_ext_display_is_registered',
     'sheng_ext_display_on_stop',
     'plugRetryTimer',
+    'pendingPlugToken_',
+    'sheng_dp_is_ready()',
 ):
     if marker not in ext_src:
         raise SystemExit(f'FAIL: ShengExternalDisplay.cpp missing {marker!r}')
@@ -241,7 +243,7 @@ for name in ('kExtSmmuSlotBase', 'kExtDirectSlots', 'kExtScratchSlot', 'kExtMaxP
 slot_check += '''
 static_assert(kExtSmmuSlotBase == 4 && kExtDirectSlots == 3);
 static_assert(kExtScratchSlot == kExtSmmuSlotBase + kExtDirectSlots);
-static_assert(kExtMaxPages == 8192);
+static_assert(kExtMaxPages == 16384);
 '''
 ufs = ROOT / 'drivers/ShengUfs'
 includes = ['-I', str(ufs)]
@@ -291,12 +293,12 @@ def extract_brace_block(src, signature):
 # Exercise real ShengExternalDisplay layout validation, stop-pin (B1), and UBWC slot-matching/selection (M7/M8) methods.
 with tempfile.TemporaryDirectory() as tmp:
     t = Path(tmp)
-    if ext_src.count("= extSurfaceStride(surface, fmt, planes);") != 2:
-        raise SystemExit("external validation and submission must agree on the pitch")
-    if ext_src.count("extSurfacePlaneOffsetValid(surface, fmt, planes)") != 2:
-        raise SystemExit("external validation and submission must agree on plane 0 offset check")
+    if ext_src.count("extValidateSurfaceLayout(surface,") < 2:
+        raise SystemExit("validateSwap() and kickOnce() must both share extValidateSurfaceLayout()")
     if "if (slotIdx == -2)" not in ext_src:
         raise SystemExit("kickOnce() must reject unmappable registered UBWC (-2) without linear/scratch fallback")
+    if "sheng_dp_sink_ready_for_display()" in ext_src:
+        raise SystemExit("ShengExternalDisplay.cpp must call sheng_dp_is_ready(), not 0-arg sheng_dp_sink_ready_for_display()")
     ext_inc = '\n\n'.join([
         extract_brace_block(ext_src, 'inline uint64_t extSurfaceStride(').replace(
             '&native_legacy_surface_plane_stride', 'native_legacy_surface_plane_stride'),
@@ -325,7 +327,7 @@ constexpr IOReturn kIOReturnSuccess = 0;
 constexpr unsigned kIOMemoryMapperNone = 0;
 constexpr unsigned kExtDirectSlots = 3;
 constexpr unsigned kExtSmmuSlotBase = 4;
-constexpr unsigned kExtMaxPages = 8192;
+constexpr unsigned kExtMaxPages = 16384;
 
 struct OSObject {
     int refs = 1;
@@ -524,21 +526,30 @@ int main() {
     assert(s2 >= 0 && s2 != s1 && h.directSlots[s2].ubwc.pixel_offset == gRegOff);
     assert(h.directSlots[s1].compMemory == &compB);
 
-    // 4. Oversized (> 32 MiB) 4K UBWC companion MUST return -2 and NEVER fall back to linear scanout!
+    // 4. 4K60 UBWC companion (33.87 MiB = 8269 pages <= 64 MiB slot) MUST map directly as UBWC!
     h.activeWidth = 3840u; h.activeHeight = 2160u;
     OSObject surf4k{};
     IOMemoryDescriptor lin4k{}; lin4k.pa = 0x84000000ull; lin4k.len = 3840u * 2160u * 4u;
     const uint32_t off4k = 139264u, pitch4k = 15616u, flag4k = 256u, tot4k = off4k + pitch4k * 2160u;
-    assert(tot4k > kExtMaxPages * 4096u);
+    assert(tot4k > 8192u * 4096u && tot4k <= kExtMaxPages * 4096u);
     IOMemoryDescriptor comp4k{}; comp4k.pa = 0x94000000ull; comp4k.len = tot4k;
     gRegReady = true; gRegComp = &comp4k; gRegTotal = tot4k; gRegOff = off4k; gRegPitch = pitch4k; gRegFlag = flag4k;
-    assert(h.mapDirectSlot(&surf4k, &lin4k) == -2);
-    assert(comp4k.refs == 1 && comp4k.prepares == 0 && lin4k.refs == 1 && lin4k.prepares == 0);
+    const int s4k = h.mapDirectSlot(&surf4k, &lin4k);
+    assert(s4k >= 0 && h.directSlots[s4k].ubwc.active == 1u && h.directSlots[s4k].ubwc.pixel_pitch == pitch4k);
+    assert(h.directSlots[s4k].compMemory == &comp4k && comp4k.refs == 2 && comp4k.prepares == 1);
+
+    // 4b. Truly oversized (> 64 MiB) UBWC companion MUST return -2 and NEVER fall back to linear scanout!
+    OSObject surfHuge{};
+    IOMemoryDescriptor linHuge{}; linHuge.pa = 0x86000000ull; linHuge.len = 3840u * 2160u * 4u;
+    IOMemoryDescriptor compHuge{}; compHuge.pa = 0x96000000ull; compHuge.len = kExtMaxPages * 4096u + 4096u;
+    gRegReady = true; gRegComp = &compHuge; gRegTotal = tot4k; gRegOff = off4k; gRegPitch = pitch4k; gRegFlag = flag4k;
+    assert(h.mapDirectSlot(&surfHuge, &linHuge) == -2);
+    assert(compHuge.refs == 1 && compHuge.prepares == 0 && linHuge.refs == 1 && linHuge.prepares == 0);
 
     // 5. Registered UBWC whose retain/prepare fails must also return -2 (forbid linear scanout)!
     gFailRetainComp = true;
-    assert(h.mapDirectSlot(&surf4k, &lin4k) == -2);
-    assert(lin4k.refs == 1 && lin4k.prepares == 0);
+    assert(h.mapDirectSlot(&surfHuge, &linHuge) == -2);
+    assert(linHuge.refs == 1 && linHuge.prepares == 0);
     gFailRetainComp = false;
 
     // 6. Failed sheng_dp_dpu_stop() MUST NOT unmap or release direct slots and MUST arm retry timer.
@@ -554,7 +565,9 @@ int main() {
     assert(!h.pendingDpuStop && h.timer.cancels == 1u && h.shownSlot == -1 && h.pendingSlot == -1);
     assert(gSlotMapped[4] == 0u && gSlotMapped[5] == 0u && gSlotMapped[6] == 0u);
     assert(surf.refs == 1 && linMem.refs == 1 && linMem.prepares == 0);
+    assert(surf4k.refs == 1 && lin4k.refs == 1 && lin4k.prepares == 0);
     assert(compA.refs == 1 && compA.prepares == 0 && compB.refs == 1 && compB.prepares == 0);
+    assert(comp4k.refs == 1 && comp4k.prepares == 0);
 
     std::printf("PASS: ShengExternalDisplay layout/UBWC-guard/stop-pin host test\n");
     return 0;

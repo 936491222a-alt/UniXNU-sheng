@@ -243,6 +243,7 @@ public:
 static IOService *activeExternalDisplay = nullptr;
 static IOService *activeExternalNub = nullptr;
 static bool activeExternalDtAttached = false;
+static bool activeExternalAttachInProgress = false;
 static IOLock *volatile activeExternalDtLock = nullptr;
 
 bool sheng_ext_display_is_registered(IOService *disp);
@@ -322,12 +323,12 @@ public:
                 return;
             }
             connected = true;
-            __atomic_store_n(&allowServiceRegister_, true, __ATOMIC_RELEASE);
             if (!ensureServiceRegistered(__atomic_load_n(&deferredRegOptions_, __ATOMIC_ACQUIRE))) {
                 connected = false;
                 pendingPlugRetry_ = true;
                 return;
             }
+            __atomic_store_n(&allowServiceRegister_, true, __ATOMIC_RELEASE);
             pendingPlugRetry_ = false;
             gHotplugNotifies.fetch_add(1, std::memory_order_acq_rel);
         } else {
@@ -350,8 +351,9 @@ public:
         }
         uint32_t alwaysReg = 0;
         if (PE_parse_boot_argn("dp-always-reg", &alwaysReg, sizeof(alwaysReg)) && alwaysReg != 0) {
-            __atomic_store_n(&allowServiceRegister_, true, __ATOMIC_RELEASE);
-            (void)ensureServiceRegistered(__atomic_load_n(&deferredRegOptions_, __ATOMIC_ACQUIRE));
+            if (ensureServiceRegistered(__atomic_load_n(&deferredRegOptions_, __ATOMIC_ACQUIRE))) {
+                __atomic_store_n(&allowServiceRegister_, true, __ATOMIC_RELEASE);
+            }
         }
         gHotplugCbCtx.store(this, std::memory_order_release);
         if (gDpReadyAtBoot.load(std::memory_order_acquire)) {
@@ -431,13 +433,20 @@ int sheng_ext_display_attach(void) {
         }
     }
     IOLockLock(dtLock);
-    const bool alreadyActive = (activeExternalDisplay != nullptr);
+    const bool skipAttach = (activeExternalDisplay != nullptr) || activeExternalAttachInProgress;
+    if (!skipAttach) activeExternalAttachInProgress = true;
     IOLockUnlock(dtLock);
-    if (alreadyActive) return 0;
+    if (skipAttach) return 0;
 
     IOService *parent = IOService::getResourceService();
     IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
-    if (!parent || !dtParent) { OSSafeReleaseNULL(dtParent); return -2; }
+    if (!parent || !dtParent) {
+        IOLockLock(dtLock);
+        activeExternalAttachInProgress = false;
+        IOLockUnlock(dtLock);
+        OSSafeReleaseNULL(dtParent);
+        return -2;
+    }
     IOService *extDisp = sheng_external_display_allocate();
     IOService *extNub = new IOService;
     int rc = -3;
@@ -495,6 +504,9 @@ int sheng_ext_display_attach(void) {
     OSSafeReleaseNULL(extDisp);
     OSSafeReleaseNULL(extNub);
     OSSafeReleaseNULL(dtParent);
+    IOLockLock(dtLock);
+    activeExternalAttachInProgress = false;
+    IOLockUnlock(dtLock);
     return rc;
 }
 
@@ -552,6 +564,7 @@ struct HarnessFixture {
         activeExternalDisplay = nullptr;
         activeExternalNub = nullptr;
         activeExternalDtAttached = false;
+        activeExternalAttachInProgress = false;
         builtinNub->detachFromParent(armIo, gIODTPlane);
         OSSafeReleaseNULL(builtinNub);
         gArmIoDtNode = nullptr;
@@ -765,6 +778,6 @@ int main() {
     for (mock_iokit::IOLock *l : mock_iokit::gAllLocks) delete l;
     mock_iokit::gAllLocks.clear();
     __atomic_store_n(&mock_iokit::activeExternalDtLock, nullptr, __ATOMIC_RELEASE);
-    std::printf("PASS sheng_ext_display_reg_host (%d checks)\n", mock_iokit::gChecks.load());
+    std::printf("PASS sheng_ext_display_reg_host (%d checks)\n", gChecks.load());
     return 0;
 }
