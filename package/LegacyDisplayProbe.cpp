@@ -22,6 +22,7 @@ extern "C" IOService *native_legacy_display_allocate(void);
 extern "C" void sheng_external_display_static_init(void) __asm__("__GLOBAL__sub_I_ShengExternalDisplay.cpp") __attribute__((weak_import));
 extern "C" IOService *sheng_external_display_allocate(void) __attribute__((weak_import));
 extern "C" bool sheng_ext_display_is_registered(IOService *disp) __attribute__((weak_import));
+extern "C" bool sheng_ext_display_hw_owned(IOService *disp) __attribute__((weak_import));
 #endif
 extern "C" void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
 extern "C" IOService *native_gop_presenter_create(void);
@@ -767,6 +768,10 @@ extern "C" int sheng_ext_display_attach(void) {
                     activeExternalNub = nullptr;
                     activeExternalParent = nullptr;
                     activeExternalDtAttached = false;
+                }
+                if (extAttached && (&sheng_ext_display_hw_owned && sheng_ext_display_hw_owned(extDisp))) {
+                    activeExternalHwPinned = true;
+                    activeExternalPinnedDisplay = extDisp;
                 }
                 activeExternalStopRequested = false;
                 IOLockUnlock(dtLock);
