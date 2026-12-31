@@ -18,13 +18,13 @@ with tempfile.TemporaryDirectory(prefix='sheng-dp-host-') as tmp:
         exe = tmp_path / name
         build = subprocess.run(
             [compiler, *extra_flags, '-Wall', '-Wextra', '-Werror', '-O1', '-g',
-             '-fsanitize=address,undefined', str(PACKAGE / 'tests/sheng_dp_core_host.c'),
-             '-o', str(exe)],
-            capture_output=True, text=True)
+             '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined',
+             str(PACKAGE / 'tests/sheng_dp_core_host.c'), '-o', str(exe)],
+            capture_output=True, text=True, timeout=60)
         if build.returncode != 0:
             sys.stderr.write(build.stderr)
             raise SystemExit(f'FAIL: sheng dp host tests ({compiler} build)')
-        res = subprocess.run([str(exe)], capture_output=True, text=True)
+        res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
         sys.stderr.write(res.stderr)
         if res.returncode != 0:
             raise SystemExit(f'FAIL: sheng dp host tests ({compiler} run)')
@@ -32,13 +32,13 @@ with tempfile.TemporaryDirectory(prefix='sheng-dp-host-') as tmp:
     reg_exe = tmp_path / 'sheng-ext-display-reg-host'
     reg_build = subprocess.run(
         ['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
-         '-fsanitize=address,undefined', '-pthread',
+         '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined', '-pthread',
          str(PACKAGE / 'tests/sheng_ext_display_reg_host.cpp'), '-o', str(reg_exe)],
-        capture_output=True, text=True)
+        capture_output=True, text=True, timeout=60)
     if reg_build.returncode != 0:
         sys.stderr.write(reg_build.stderr)
         raise SystemExit('FAIL: sheng ext display reg host test (c++ build)')
-    reg_res = subprocess.run([str(reg_exe)], capture_output=True, text=True)
+    reg_res = subprocess.run([str(reg_exe)], capture_output=True, text=True, timeout=60)
     sys.stderr.write(reg_res.stderr)
     if reg_res.returncode != 0:
         raise SystemExit('FAIL: sheng ext display reg host test (c++ run)')
@@ -310,7 +310,9 @@ with tempfile.TemporaryDirectory() as tmp:
         extract_brace_block(ext_src, 'void releaseDirectSlots()'),
         extract_brace_block(ext_src, 'bool tryStopDpuAndReleaseSlots()'),
         extract_brace_block(ext_src, 'bool directSlotMatchesUbwc('),
-        extract_brace_block(ext_src, 'int mapDirectSlot('),
+        extract_brace_block(ext_src, 'int mapDirectSlot(').replace(
+            '&native_dpu_retain_ubwc_companion', 'native_dpu_retain_ubwc_companion').replace(
+            '&native_dpu_query_ubwc_surface', 'native_dpu_query_ubwc_surface'),
     ])
     (t / 'ext_methods.inc').write_text(ext_inc + '\n')
     ext_cpp = t / 'ext_slot_stop_host.cpp'
@@ -407,25 +409,28 @@ static void native_dpu_set_scanout_slot(unsigned slot, uint64_t pa) {
 }
 static bool sheng_dp_dpu_stop(void) { return gStopSucceeds; }
 static bool native_dpu_ubwc_ready(void) { return true; }
-static bool native_dpu_retain_ubwc_companion(uint64_t, IOMemoryDescriptor **out_comp,
-                                             uint32_t *tot, uint32_t *off, uint32_t *pitch, uint32_t *flag) {
-    if (!gRegReady || gFailRetainComp || !out_comp) return false;
-    *out_comp = gRegComp;
-    if (gRegComp) { gRegComp->retain(); gRegComp->prepare(); }
-    if (tot) *tot = gRegTotal;
-    if (off) *off = gRegOff;
-    if (pitch) *pitch = gRegPitch;
-    if (flag) *flag = gRegFlag;
-    return true;
-}
-static bool native_dpu_query_ubwc_surface(uint64_t, uint32_t *tot, uint32_t *off, uint32_t *pitch, uint32_t *flag) {
-    if (!gRegReady) return false;
-    if (tot) *tot = gRegTotal;
-    if (off) *off = gRegOff;
-    if (pitch) *pitch = gRegPitch;
-    if (flag) *flag = gRegFlag;
-    return true;
-}
+static bool (*native_dpu_retain_ubwc_companion)(uint64_t, IOMemoryDescriptor **,
+                                                uint32_t *, uint32_t *, uint32_t *, uint32_t *) =
+    [](uint64_t, IOMemoryDescriptor **out_comp,
+       uint32_t *tot, uint32_t *off, uint32_t *pitch, uint32_t *flag) {
+        if (!gRegReady || gFailRetainComp || !out_comp) return false;
+        *out_comp = gRegComp;
+        if (gRegComp) { gRegComp->retain(); gRegComp->prepare(); }
+        if (tot) *tot = gRegTotal;
+        if (off) *off = gRegOff;
+        if (pitch) *pitch = gRegPitch;
+        if (flag) *flag = gRegFlag;
+        return true;
+    };
+static bool (*native_dpu_query_ubwc_surface)(uint64_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *) =
+    [](uint64_t, uint32_t *tot, uint32_t *off, uint32_t *pitch, uint32_t *flag) {
+        if (!gRegReady) return false;
+        if (tot) *tot = gRegTotal;
+        if (off) *off = gRegOff;
+        if (pitch) *pitch = gRegPitch;
+        if (flag) *flag = gRegFlag;
+        return true;
+    };
 static bool native_dpu_ubwc_companion_matches(uint64_t, const IOMemoryDescriptor *comp_desc, bool cur_active) {
     return (gRegReady == cur_active) && (!gRegReady || gRegComp == comp_desc);
 }
@@ -455,6 +460,7 @@ struct ExtHarness {
     uint32_t activeWidth = 1920u;
     uint32_t activeHeight = 1080u;
     bool pendingDpuStop = false;
+    bool pendingScratch = false;
     IOTimerEventSource timer{};
     IOTimerEventSource *stopRetryTimer = &timer;
 #include "ext_methods.inc"
@@ -474,6 +480,12 @@ int main() {
     planeOffset = 4096u;
     assert(!h.extValidateSurfaceLayout(&surf, 3840u, 2160u));
     planeOffset = 0u;
+    // Missing plane 0 offset getter must fail closed for 1-plane &BGA (A03).
+    auto savedOffsetFn = native_legacy_surface_plane_offset;
+    native_legacy_surface_plane_offset = nullptr;
+    assert(!h.extValidateSurfaceLayout(&surf, 3840u, 2160u));
+    assert(h.extSurfacePlaneOffsetValid(&surf, 0x42475241u, 0u));
+    native_legacy_surface_plane_offset = savedOffsetFn;
     // Unaligned stride (15361) must be rejected; max 4-byte aligned (65532) passes when alloc/desc fit.
     planePitch = 15361u; gSurfAlloc = 15361u * 2160u; desc4k.len = gSurfAlloc;
     assert(!h.extValidateSurfaceLayout(&surf, 3840u, 2160u));
@@ -526,7 +538,7 @@ int main() {
     assert(s2 >= 0 && s2 != s1 && h.directSlots[s2].ubwc.pixel_offset == gRegOff);
     assert(h.directSlots[s1].compMemory == &compB);
 
-    // 4. 4K60 UBWC companion (33.87 MiB = 8269 pages <= 64 MiB slot) MUST map directly as UBWC!
+    // 4. 4K60 UBWC companion (33.87 MB / 32.30 MiB = 8269 pages <= 64 MiB slot) MUST map directly as UBWC!
     h.activeWidth = 3840u; h.activeHeight = 2160u;
     OSObject surf4k{};
     IOMemoryDescriptor lin4k{}; lin4k.pa = 0x84000000ull; lin4k.len = 3840u * 2160u * 4u;
@@ -552,6 +564,13 @@ int main() {
     assert(linHuge.refs == 1 && linHuge.prepares == 0);
     gFailRetainComp = false;
 
+    // 5b. Registered UBWC with missing retain symbol (query only) MUST still return -2 (A05)!
+    auto savedRetainFn = native_dpu_retain_ubwc_companion;
+    native_dpu_retain_ubwc_companion = nullptr;
+    assert(h.mapDirectSlot(&surfHuge, &linHuge) == -2);
+    assert(linHuge.refs == 1 && linHuge.prepares == 0);
+    native_dpu_retain_ubwc_companion = savedRetainFn;
+
     // 6. Failed sheng_dp_dpu_stop() MUST NOT unmap or release direct slots and MUST arm retry timer.
     gStopSucceeds = false;
     const unsigned unmapsBefore = gUnmaps;
@@ -576,8 +595,10 @@ int main() {
     ext_exe = t / 'ext_slot_stop_host'
     subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
                     '-Wno-tautological-pointer-compare', '-Wno-address', '-Wno-unknown-warning-option',
-                    '-O1', '-g', '-fsanitize=address,undefined',
-                    '-I', str(PACKAGE), '-I', str(t), str(ext_cpp), '-o', str(ext_exe)], check=True)
-    print(subprocess.run([str(ext_exe)], check=True, capture_output=True, text=True).stdout.strip())
+                    '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined',
+                    '-I', str(PACKAGE), '-I', str(t), str(ext_cpp), '-o', str(ext_exe)], check=True, timeout=60)
+    res_ext = subprocess.run([str(ext_exe)], check=True, capture_output=True, text=True, timeout=60)
+    sys.stderr.write(res_ext.stderr)
+    print(res_ext.stdout.strip())
 
 print('PASS: sheng USB-C DP host tests and wiring invariants')
