@@ -93,6 +93,11 @@ void sheng_battmgr_channel_reset(ShengBattmgr *b)
         b->charge_suspended_by_us || b->smart_chg_applied_pct || b->smart_chg_clear_unconfirmed ||
         b->suspend_in_flight >= 0 || b->suspend_wanted >= 0 || b->suspend_verify_pending > 0 ||
         b->smart_chg_hw_unknown;
+    const int had_unconfirmed_fcc_derate =
+        b->fcc_derate_guard || b->fcc_verify_pending > 0u ||
+        (b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked &&
+         ((b->fcc_acked != 0u && b->fcc_wanted < b->fcc_acked) ||
+          (b->fcc_acked == 0u && b->fcc_wanted < SHENG_BATTMGR_FCC_DEFAULT_UA)));
     sheng_battmgr_init(b);
     b->sdp_limit_ua = saved_sdp;
     b->smart_chg_hw_unknown = 1u;
@@ -100,6 +105,10 @@ void sheng_battmgr_channel_reset(ShengBattmgr *b)
         b->smart_chg_mode = saved_mode;
         b->charge_suspended_by_us = 1u;
         b->smart_chg_clear_unconfirmed = 1u;
+    }
+    if (had_unconfirmed_fcc_derate) {
+        b->fcc_derate_guard = 1u;
+        b->fcc_timeout_dirty = 1u;
     }
 }
 
@@ -211,7 +220,12 @@ void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua)
             (b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked &&
              ((b->fcc_acked != 0u && b->fcc_wanted < b->fcc_acked) ||
               (b->fcc_acked == 0u && b->fcc_wanted < SHENG_BATTMGR_FCC_DEFAULT_UA)));
-        if (unconfirmed_derate) b->fcc_derate_guard = 1u;
+        if (unconfirmed_derate) {
+            b->fcc_derate_guard = 1u;
+            /* Invalidate stale fcc_acked so even a matching recomputed FCC target forces a fresh
+             * hardware write & confirmation before releasing fcc_derate_guard. */
+            b->fcc_acked = 0u;
+        }
         b->fcc_wanted = 0u;
         b->fcc_tries = 0;
         b->fcc_verify_pending = 0;
@@ -250,7 +264,7 @@ int sheng_battmgr_suspend_settled(const ShengBattmgr *b)
     if (b->suspend_wanted == 0 && (fcc_derate_pending || b->fcc_derate_guard)) {
         if (fcc_derate_pending) return fcc_gave_up ? BmSleepDegraded : BmSleepPending;
         return (b->fcc_in_flight != 0u || fcc_verifying ||
-                (b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked && b->fcc_tries < 3u))
+                (b->fcc_wanted != 0u && (b->fcc_wanted != b->fcc_acked || b->fcc_derate_guard) && b->fcc_tries < 3u))
                ? BmSleepPending : BmSleepDegraded;
     }
     if (b->suspend_wanted >= 0) {
@@ -272,9 +286,12 @@ int sheng_battmgr_sleep_settled(const ShengBattmgr *b, int charge_thermal_enable
     if (suspend_state == BmSleepPending) return BmSleepPending;
     if (!charge_thermal_enabled || !external_connected) return suspend_state;
     if (b->fcc_in_flight != 0u || b->fcc_verify_pending > 0u) return BmSleepPending;
-    const int fcc_gave_up = b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked && b->fcc_tries >= 3u;
-    const int fcc_confirmed = b->fcc_wanted == 0u || b->fcc_wanted == b->fcc_acked;
-    if (!fcc_confirmed && !fcc_gave_up) return BmSleepPending;
+    const int fcc_gave_up = b->fcc_wanted != 0u &&
+        (b->fcc_wanted != b->fcc_acked || b->fcc_derate_guard) && b->fcc_tries >= 3u;
+    const int fcc_confirmed = !b->fcc_derate_guard &&
+        (b->fcc_wanted == 0u || b->fcc_wanted == b->fcc_acked);
+    const int fcc_guard_unfed = b->fcc_derate_guard && b->fcc_wanted == 0u;
+    if (!fcc_confirmed && !fcc_gave_up && !fcc_guard_unfed) return BmSleepPending;
     if (b->thermal_in_flight >= 0) return BmSleepPending;
     const int thermal_held_for_fcc = b->thermal_wanted >= 0 && b->thermal_wanted != b->thermal_acked &&
         ((b->thermal_acked >= 0 && b->thermal_wanted < b->thermal_acked) ||
@@ -285,7 +302,8 @@ int sheng_battmgr_sleep_settled(const ShengBattmgr *b, int charge_thermal_enable
         (b->thermal_tries >= 3u || thermal_held_for_fcc);
     const int thermal_confirmed = b->thermal_wanted < 0 || b->thermal_wanted == b->thermal_acked;
     if (!thermal_confirmed && !thermal_gave_up) return BmSleepPending;
-    if (suspend_state == BmSleepDegraded || fcc_gave_up || thermal_gave_up) return BmSleepDegraded;
+    if (suspend_state == BmSleepDegraded || fcc_gave_up || fcc_guard_unfed || thermal_gave_up)
+        return BmSleepDegraded;
     return BmSleepConfirmed;
 }
 
@@ -350,7 +368,8 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
     const int thermal_due = b->thermal_wanted >= 0 && b->thermal_wanted != b->thermal_acked && b->thermal_tries < 3;
-    const int fcc_due = b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked &&
+    const int fcc_due = b->fcc_wanted != 0u &&
+        (b->fcc_wanted != b->fcc_acked || b->fcc_derate_guard) &&
         b->fcc_tries < 3 && b->fcc_verify_pending == 0u;
     const int fcc_lower_pending = b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked &&
         (b->fcc_acked == 0u || b->fcc_wanted < b->fcc_acked);

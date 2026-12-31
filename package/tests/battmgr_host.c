@@ -998,30 +998,82 @@ int main(void)
         CHECK(board[SHENG_BATTMGR_SMART_CHG] == 0 &&
               sheng_battmgr_suspend_settled(&b) == BmSleepConfirmed);
 
-        /* 13e. P0-R3-C1 regression: degraded wake clearing fcc_wanted=0 while a derate was unconfirmed
-         * MUST latch fcc_derate_guard so 0x70 disable stays held until a fresh valid FCC is confirmed! */
+        /* 13e. P0-R3-C1 + P0-R4-C1/C2 + P1-R4-C1 regressions:
+         *  (a) Degraded wake clearing fcc_wanted=0 latches fcc_derate_guard=1 AND invalidates stale
+         *      fcc_acked, so even if the recomputed awake FCC equals the old fcc_acked (3 A), a fresh
+         *      FCC write + ACK MUST occur before releasing 0x70;
+         *  (b) Back-to-back sleep with suspend_wanted==-1, fcc_wanted==0, fcc_derate_guard==1
+         *      reports BmSleepDegraded (never BmSleepConfirmed) while externally powered + thermal on;
+         *  (c) GLINK channel_reset() preserves fcc_derate_guard (and fcc_timeout_dirty) so persisted
+         *      0x70 cannot be cleared on reconnect until fresh FCC read-back confirmation or unplug! */
         sheng_battmgr_init(&b);
         b.cycles_done = 1;
         board[SHENG_BATTMGR_SMART_CHG] = 0;
+        battery[SHENG_BATTMGR_PROP_CHARGE_CURRENT] = 3000000;
+        /* Establish prior fcc_acked == 3 A. */
+        sheng_battmgr_set_fcc_ua(&b, 3000000u);
+        CHECK(sheng_battmgr_next(&b, request) == 24); answer(request, reply); sheng_battmgr_receive(&b, reply, 24);
+        CHECK(b.fcc_acked == 3000000u);
         sheng_battmgr_set_charge_limit(&b, 60);
         CHECK(sheng_battmgr_next(&b, request) == 24); answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
         CHECK(b.charge_suspended_by_us == 1 && board[SHENG_BATTMGR_SMART_CHG] == 2);
         sheng_battmgr_set_fcc_ua(&b, 2000000u);
         sheng_battmgr_set_charge_limit(&b, 0);
-        /* Wake arrives BEFORE 2 A is confirmed (and temperature is invalid, so no new FCC is pushed):
-         * set_fcc_ua(0) latches fcc_derate_guard=1 -> 0x70 disable MUST NOT fire! */
+        /* Wake arrives BEFORE 2 A is confirmed: latches fcc_derate_guard=1 and clears stale fcc_acked! */
         sheng_battmgr_set_fcc_ua(&b, 0u);
-        CHECK(b.fcc_derate_guard == 1u && sheng_battmgr_next(&b, request) == 0);
+        CHECK(b.fcc_derate_guard == 1u && b.fcc_acked == 0u && sheng_battmgr_next(&b, request) == 0);
         CHECK(sheng_battmgr_suspend_settled(&b) == BmSleepDegraded &&
               sheng_battmgr_sleep_settled(&b, 1, 1) == BmSleepDegraded);
-        /* Once valid temperature recovers and pushes & confirms a safe FCC (3 A), 0x70 releases! */
+        /* (b) Back-to-back sleep with suspend_wanted==-1 and fcc_wanted==0 while guard==1 -> BmSleepDegraded! */
+        {
+            ShengBattmgr b_sleep = b;
+            b_sleep.suspend_wanted = -1;
+            b_sleep.smart_chg_clear_unconfirmed = 0;
+            CHECK(sheng_battmgr_suspend_settled(&b_sleep) == BmSleepConfirmed);
+            CHECK(sheng_battmgr_sleep_settled(&b_sleep, 1, 1) == BmSleepDegraded);
+            CHECK(sheng_battmgr_sleep_settled(&b_sleep, 1, 0) == BmSleepConfirmed); /* unplugged safe */
+        }
+        /* (a) Recomputed awake FCC equals prior 3 A -> MUST still emit fresh write and clear guard! */
         sheng_battmgr_set_fcc_ua(&b, 3000000u);
+        CHECK(sheng_battmgr_suspend_settled(&b) == BmSleepPending &&
+              sheng_battmgr_sleep_settled(&b, 1, 1) == BmSleepPending);
         CHECK(sheng_battmgr_next(&b, request) == 24 &&
               le32(request + 8) == SHENG_BATTMGR_OP_BATTERY_SET &&
               le32(request + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT &&
               le32(request + 20) == 3000000u);
         answer(request, reply); sheng_battmgr_receive(&b, reply, 24);
         CHECK(b.fcc_acked == 3000000u && b.fcc_derate_guard == 0u);
+        CHECK(sheng_battmgr_next(&b, request) == 24 &&
+              le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
+              le32(request + 16) == SHENG_BATTMGR_SMART_CHG &&
+              le32(request + 20) == SHENG_SMART_CHG_NAV_DISABLE);
+        answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        CHECK(board[SHENG_BATTMGR_SMART_CHG] == 0 && sheng_battmgr_suspend_settled(&b) == BmSleepConfirmed);
+
+        /* (c) GLINK channel_reset() while fcc_derate_guard==1 (or unconfirmed derate) preserves guard
+         *     across reconnect so persisted 0x70 is NOT cleared until fresh FCC read-back confirms <= target! */
+        sheng_battmgr_set_charge_limit(&b, 60);
+        CHECK(sheng_battmgr_next(&b, request) == 24); answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        CHECK(b.charge_suspended_by_us == 1 && board[SHENG_BATTMGR_SMART_CHG] == 2);
+        sheng_battmgr_set_fcc_ua(&b, 1800000u); /* unconfirmed derate */
+        sheng_battmgr_channel_reset(&b);
+        CHECK(b.fcc_derate_guard == 1u && b.fcc_timeout_dirty == 1u && b.smart_chg_hw_unknown == 1u);
+        /* Reconnect with target=0 and invalid temp (no FCC pushed yet): reads BmSmartChg==2,
+         * queues suspend_wanted=0, yet MUST hold 0x70 disable while fcc_derate_guard==1! */
+        sheng_battmgr_refresh(&b, 1); run_cycle(&b);
+        CHECK(b.suspend_wanted == 0 && sheng_battmgr_next(&b, request) == 0 && board[SHENG_BATTMGR_SMART_CHG] == 2);
+        CHECK(sheng_battmgr_sleep_settled(&b, 1, 1) == BmSleepDegraded);
+        /* Once valid temp pushes 2 A FCC and read-back confirms BmChargeCurrent <= 2 A, guard clears & 0x70 releases! */
+        battery[SHENG_BATTMGR_PROP_CHARGE_CURRENT] = 2000000;
+        sheng_battmgr_set_fcc_ua(&b, 2000000u);
+        CHECK(sheng_battmgr_next(&b, request) == 24 &&
+              le32(request + 8) == SHENG_BATTMGR_OP_BATTERY_SET &&
+              le32(request + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT &&
+              le32(request + 20) == 2000000u);
+        answer(request, reply); sheng_battmgr_receive(&b, reply, 24);
+        CHECK(b.fcc_verify_pending == 1u && b.fcc_derate_guard == 1u);
+        run_cycle(&b);
+        CHECK(b.fcc_acked == 2000000u && b.fcc_derate_guard == 0u && b.fcc_timeout_dirty == 0u);
         CHECK(sheng_battmgr_next(&b, request) == 24 &&
               le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
               le32(request + 16) == SHENG_BATTMGR_SMART_CHG &&
