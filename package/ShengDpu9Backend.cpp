@@ -1019,8 +1019,17 @@ static uint32_t applyPendingPcc() {
     pccUnlock();
 
     const unsigned mixers = (st.topo.mixers > 0u && st.topo.mixers <= 2u) ? st.topo.mixers : 2u;
+    const uint32_t effectiveMask = mask & ((1u << mixers) - 1u);
+    if (effectiveMask == 0u) {
+        syncPccDiag(mask);
+        if (pccLock()) {
+            if (gPccSeq == snapSeq) gPccPending = false;
+            pccUnlock();
+        }
+        return 0u;
+    }
     for (unsigned s = 0u; s < mixers; ++s) {
-        if (!(mask & (1u << s))) continue;
+        if (!(effectiveMask & (1u << s))) continue;
         const uint32_t base = shengDsppBase(s) + sm8550_dpu9::kDsppPccOffset;
         st.io.wrMdp(st.io.cookie, base, regs.opMode);
         if (regs.opMode) {
@@ -1031,7 +1040,7 @@ static uint32_t applyPendingPcc() {
     st.io.barrier(st.io.cookie);
     const uint32_t ctl = sm8550_dpu9::ctlBase(0u);
     for (unsigned s = 0u; s < mixers; ++s) {
-        if (!(mask & (1u << s))) continue;
+        if (!(effectiveMask & (1u << s))) continue;
         st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlDsppFlushBase + s * 4u, (1u << 4));
     }
     native_dpu9_color_diag[5] = native_dpu9_color_diag[5] + 1u;
@@ -1965,7 +1974,7 @@ static void programCtl0Mixers(Dpu9State &st, const sm8550_dpu9::rm::Plan &plan,
     }
 }
 
-static void replayColdResetFrcLocked(Dpu9State &st, bool clearOnFailure, bool mmioAlreadyHeld) {
+static void replayColdResetFrcLocked(Dpu9State &st, bool clearOnFailure) {
     if (&sheng_display_standby_consume_cold_reset != nullptr &&
         sheng_display_standby_consume_cold_reset()) {
         st.coldResetReplayPending = true;
@@ -1977,31 +1986,26 @@ static void replayColdResetFrcLocked(Dpu9State &st, bool clearOnFailure, bool mm
     }
     RefreshStandbyGuard standbyGuard;
     if (!standbyGuard.entered()) return;
-    if (!mmioAlreadyHeld) {
-        DpuMmioGuard mmio;
-        if (!mmio.entered()) return;
-        if (&sheng_display_standby_panel_frc_post &&
-            sheng_display_standby_panel_frc_post(st.refreshHz) == 0) {
-            ++st.refreshFrcOk;
-            st.coldResetReplayPending = false;
-            st.refreshFault = false;
-        } else {
-            ++st.refreshFrcFail;
-            st.refreshFault = true;
-            if (clearOnFailure) st.coldResetReplayPending = false;
-        }
-        return;
+    DpuMmioGuard mmio;
+    if (!mmio.entered()) return;
+    int rc = -5;
+    if (&sheng_display_standby_panel_frc_post) {
+        rc = sheng_display_standby_panel_frc_post(st.refreshHz);
     }
-    if (&sheng_display_standby_panel_frc_post &&
-        sheng_display_standby_panel_frc_post(st.refreshHz) == 0) {
+    if (rc == 0) {
         ++st.refreshFrcOk;
         st.coldResetReplayPending = false;
         st.refreshFault = false;
     } else {
         ++st.refreshFrcFail;
+        st.refreshFrcLastErr = rc < 0 ? uint32_t(-rc) : uint32_t(rc);
         st.refreshFault = true;
         if (clearOnFailure) st.coldResetReplayPending = false;
     }
+    native_dpu9_refresh_diag[7] = st.refreshHz;
+    native_dpu9_refresh_diag[8] = st.refreshFrcOk;
+    native_dpu9_refresh_diag[9] = st.refreshFrcFail;
+    native_dpu9_refresh_diag[10] = st.refreshFrcLastErr;
 }
 
 static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
@@ -2173,7 +2177,6 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     // now latched the prior mask, retire/promote it; otherwise keep pendingFlushMask and
     // slot protection intact so present/poll cannot drop protection on a still-scanning buffer.
     st->refreshHz = refreshModeForHz(hz) ? hz : kShengDefaultHz;
-    replayColdResetFrcLocked(*st, false, true);
     st->started = true;
     st->hasLayout = false;
     if (st->stopNeedsDetach) {
@@ -2205,6 +2208,9 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     syncPccDiag();
     syncUbwcDiag();
     mmio.release();
+    // Replay non-60/120 Hz panel FRC after releasing DpuMmioGuard so all call sites keep the
+    // exact RefreshStandbyGuard -> DpuMmioGuard lock order.
+    replayColdResetFrcLocked(*st, false);
     hwUnlock();
     if (wake) notifyGpuScanoutReleased();
     return true;
@@ -2451,7 +2457,7 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
     // If the panel woke from cold reset without calling dpu9Start() (normal wake takes
     // blank(false) -> present()), replay non-60/120 Hz panel FRC before entering the frame
     // commit path (keeps RefreshStandbyGuard -> DpuMmioGuard ordering consistent).
-    replayColdResetFrcLocked(*st, true, false);
+    replayColdResetFrcLocked(*st, true);
 
     DpuMmioGuard mmio;
     if (!mmio.entered()) { hwUnlock(); return false; }
@@ -2655,7 +2661,7 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
     } else {
         st->blanked = false;
         st->hasLayout = false; // force full re-program on next present
-        replayColdResetFrcLocked(*st, false, false);
+        replayColdResetFrcLocked(*st, false);
     }
     syncUbwcDiag();
     hwUnlock();

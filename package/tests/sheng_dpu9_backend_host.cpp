@@ -2137,8 +2137,10 @@ int main() {
         };
         assert(ops->blank(ops->context, false));
         assert(coldFrcCalls == 1u && gDpu9.refreshFault && gDpu9.coldResetReplayPending);
+        assert(native_dpu9_refresh_diag[10] == 3u);
         assert(ops->present(ops->context, nullptr, 0u, false, &hint));
         assert(coldFrcCalls == 2u && !gDpu9.refreshFault && !gDpu9.coldResetReplayPending);
+        assert(native_dpu9_refresh_diag[8] == gDpu9.refreshFrcOk && native_dpu9_refresh_diag[9] == gDpu9.refreshFrcFail);
 
         // Verify a non-cold-reset start() does NOT silently clear an unresolved refreshFault.
         gDpu9.refreshFault = true;
@@ -2164,6 +2166,15 @@ int main() {
         mock.mdp[kCtlFlushOff] = 0u;
         assert(sheng_dpu9_set_matrix(0u, nullptr) == 0);
         assert(!gPccPending);
+
+        // Verify pcc_mask == 0 does NOT emit a spurious CTL_FLUSH DSPP summary bit (1<<29).
+        mock.mdp[kCtlFlushOff] = 0u;
+        const uint32_t pccBeforeMask0 = native_dpu9_color_diag[5];
+        assert(sheng_dpu9_set_pcc_mask(0) == 0);
+        assert(!gPccPending && mock.mdp[kCtlFlushOff] == 0u && native_dpu9_color_diag[5] == pccBeforeMask0);
+        assert(sheng_dpu9_set_pcc_mask(3) == 0);
+        assert(!gPccPending && (mock.mdp[kCtlFlushOff] & (1u << 29)) != 0u && native_dpu9_color_diag[5] == pccBeforeMask0 + 1u);
+        mock.mdp[kCtlFlushOff] = 0u;
 
         // Verify pre-validation in dpu9SwitchRefreshLocked leaves DSI link 0 untouched when link 1 mismatches.
         mock.autoRefresh = true;

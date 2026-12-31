@@ -290,11 +290,13 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
         if (self->_started && !self->_useKernelVkbd && ![pref isEqualToString:@"cgevent"]) {
             NSString *vkbdDiag = nil;
             if ([self setupKernelVkbdDeviceOnQueue:&vkbdDiag]) {
-                // Flush any held CGEvent keys/modifiers before switching injection backends.
+                // Flush any held keys/modifiers on the previous backend before switching to kernel vkbd.
+                const uint8_t zeroKeys[6] = {0, 0, 0, 0, 0, 0};
                 if (self->_cgPrevMods != 0 || self->_cgPrevKeys.count > 0) {
-                    [self sendCGEventWithMods:0 keys:NULL count:0];
+                    (void)[self sendCGEventWithMods:0 keys:zeroKeys count:0];
                 }
                 if (self->_useIOHID && self->_vkDev) {
+                    (void)[self sendReport9IOHIDWithMods:0 keys:zeroKeys];
                     if (self->_vkNeedsCancel) IOHIDUserDeviceCancel(self->_vkDev);
                     CFRelease(self->_vkDev);
                     self->_vkDev = NULL;
@@ -414,11 +416,13 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
     _lastVkbdRetryMs = nowMs;
     NSString *vkbdDiag = nil;
     if ([self setupKernelVkbdDeviceOnQueue:&vkbdDiag]) {
-        // Flush any held CGEvent keys/modifiers before switching injection backends.
+        // Flush any held keys/modifiers on the previous backend before switching to kernel vkbd.
+        const uint8_t zeroKeys[6] = {0, 0, 0, 0, 0, 0};
         if (_cgPrevMods != 0 || _cgPrevKeys.count > 0) {
-            [self sendCGEventWithMods:0 keys:NULL count:0];
+            (void)[self sendCGEventWithMods:0 keys:zeroKeys count:0];
         }
         if (_useIOHID && _vkDev) {
+            (void)[self sendReport9IOHIDWithMods:0 keys:zeroKeys];
             if (_vkNeedsCancel) IOHIDUserDeviceCancel(_vkDev);
             CFRelease(_vkDev);
             _vkDev = NULL;

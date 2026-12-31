@@ -401,7 +401,8 @@ public:
         lastMlux = 0u;
         lastLux = 0u;
         lastKelvin = 0u;
-        memset(&filter, 0, sizeof(filter));
+        const uint32_t savedInterval = filter.report_interval_us;
+        sheng_als_hid_filter_init(&filter, savedInterval);
         IOLockUnlock(stateLock);
         removeProperty("CurrentCCT");
     }

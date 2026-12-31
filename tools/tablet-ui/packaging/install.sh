@@ -67,7 +67,11 @@ echo "==> [1/5] Installing ${APP_NAME} to /Applications (root:wheel, atomic)"
 STAGE_DIR=$(/usr/bin/mktemp -d "/Applications/.${APP_NAME}.stage.XXXXXX")
 BACKUP_DIR=""
 INSTALL_COMMITTED=0
+CLEANUP_DONE=0
 cleanup_stage() {
+    rc=$?
+    [ "$CLEANUP_DONE" -eq 1 ] && return "$rc"
+    CLEANUP_DONE=1
     trap '' EXIT INT TERM
     if [ "$INSTALL_COMMITTED" -ne 1 ] && [ -n "${BACKUP_DIR:-}" ] && [ -d "$BACKUP_DIR/$APP_NAME" ]; then
         if [ -d "/Applications/$APP_NAME" ] && [ ! -L "/Applications/$APP_NAME" ]; then
@@ -100,13 +104,16 @@ cleanup_stage() {
         BACKUP_DIR=""
     fi
     [ -n "${STAGE_DIR:-}" ] && [ -d "$STAGE_DIR" ] && /bin/rm -rf "$STAGE_DIR"
+    return "$rc"
 }
-trap cleanup_stage EXIT INT TERM
+trap cleanup_stage EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 /bin/chmod 700 "$STAGE_DIR"
 /usr/sbin/chown root:wheel "$STAGE_DIR"
 /usr/bin/ditto "$HERE/$APP_NAME" "$STAGE_DIR/$APP_NAME"
 # Reject any symlink inside the staged app bundle before chown/chmod/codesign.
-if [ -n "$(/usr/bin/find "$STAGE_DIR/$APP_NAME" -type l -print | /usr/bin/head -n 1)" ]; then
+if [ -n "$(/usr/bin/find "$STAGE_DIR/$APP_NAME" -type l -print)" ]; then
     echo "Refusing app bundle containing symlinks: $STAGE_DIR/$APP_NAME" >&2
     exit 1
 fi
@@ -123,7 +130,7 @@ fi
     "$STAGE_DIR/$APP_NAME/Contents" \
     "$STAGE_DIR/$APP_NAME/Contents/MacOS" \
     "$STAGE_DIR/$APP_NAME/Contents/MacOS/ShengTabletUI"
-if [ -n "$(/usr/bin/find "$STAGE_DIR/$APP_NAME" -perm +022 -print | /usr/bin/head -n 1)" ]; then
+if [ -n "$(/usr/bin/find "$STAGE_DIR/$APP_NAME" -perm +022 -print)" ]; then
     echo "Group/other-writable files remained in $STAGE_DIR/$APP_NAME" >&2
     exit 1
 fi

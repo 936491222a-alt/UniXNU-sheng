@@ -758,6 +758,18 @@ static void test_batched_std_events(void)
     CHECK(parsed.has_sensor_data == 1u && parsed.data_count == 1u);
     CHECK(parsed.data_bits[0] == f32_bits(6500.0f));
     CHECK(parsed.accuracy == 3u);
+
+    /* Verify filter reset on invalidate preserves custom report_interval_us throttling. */
+    ShengAlsHidFilter flt;
+    sheng_als_hid_filter_init(&flt, 500000u);
+    CHECK(sheng_als_hid_filter_accept_color(&flt, 100u, 5000u, 1000u) == 1);
+    CHECK(sheng_als_hid_filter_accept_color(&flt, 100u, 5000u, 1100u) == 0);
+    const uint32_t saved_interval = flt.report_interval_us;
+    sheng_als_hid_filter_init(&flt, saved_interval);
+    CHECK(flt.report_interval_us == 500000u && flt.has_dispatched == 0u && flt.has_kelvin == 0u);
+    CHECK(sheng_als_hid_filter_accept_color(&flt, 100u, 5000u, 1200u) == 1);
+    CHECK(sheng_als_hid_filter_accept_color(&flt, 100u, 5000u, 1300u) == 0);
+    CHECK(sheng_als_hid_filter_accept_color(&flt, 100u, 5000u, 1700u) == 1);
 }
 
 int main(void)

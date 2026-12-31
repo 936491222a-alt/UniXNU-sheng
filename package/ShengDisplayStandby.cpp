@@ -349,11 +349,48 @@ bool captureBaselineIfNeeded(StandbyState *st) {
     return true;
 }
 
+static bool waitDualDsiCmdDmaIdle(StandbyState *st, unsigned maxMs) {
+    const uint32_t busyMask = SHENG_DSI_STATUS0_CMD_BUSY | SHENG_DSI_STATUS0_DMA_BUSY;
+    for (unsigned ms = 0; ms <= maxMs; ++ms) {
+        bool idle = true;
+        for (unsigned i = 0; i < 2; ++i) {
+            const uintptr_t va = st->dsi[i].va;
+            if (rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_STATUS0)) & busyMask) {
+                idle = false;
+            }
+        }
+        if (idle) {
+            for (unsigned i = 0; i < 2; ++i) {
+                const uintptr_t va = st->dsi[i].va;
+                const uint32_t intr = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL));
+                if (intr & SHENG_DSI_IRQ_CMD_DMA_DONE) {
+                    wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL),
+                         sheng_dsi_intr_clear_word(intr, SHENG_DSI_IRQ_CMD_DMA_DONE));
+                }
+            }
+            return true;
+        }
+        if (ms < maxMs) IOSleep(1);
+    }
+    return false;
+}
+
 // Sends one packet already in the MSM command DMA format (dsi_cmd_dma_add: a 4-byte header, a long packet's payload padded to a
 // multiple of 4) in LP mode to both DSI1 (slave) and DSI0 (master), matching msm_dsi_manager_cmd_xfer_trigger() on SM8550 DSI 6G
 // v2.7. tag names the packet in the audit (the DCS code of a short write).
 bool sendDualDsiPacket(StandbyState *st, const uint8_t *packet, uint32_t bytes, bool inVideoMode, uint8_t tag) {
-    if (!st->dmaBuf || !st->dmaPa || !bytes || (bytes & 3u) || bytes > 1024u) return false;
+    if (!st->dmaBuf || !st->dmaPa || !st->dsi[0].va || !st->dsi[1].va ||
+        !bytes || (bytes & 3u) || bytes > 1024u) return false;
+    // Refuse to overwrite the shared DMA page if a prior timed-out TX has not gone idle.
+    if (st->dmaBusyUncertain || !waitDualDsiCmdDmaIdle(st, 5u)) {
+        if (!waitDualDsiCmdDmaIdle(st, 20u)) {
+            st->dmaBusyUncertain = true;
+            ++st->audit.dcs_tx_fail;
+            st->audit.last_err = -0x201;
+            return false;
+        }
+        st->dmaBusyUncertain = false;
+    }
     const uint64_t t0 = mach_absolute_time();
     const uint8_t dcsCmd = tag;
 
@@ -419,13 +456,17 @@ bool sendDualDsiPacket(StandbyState *st, const uint8_t *packet, uint32_t bytes, 
     const uint64_t us = elapsedUs(t0);
     st->audit.last_dcs_us = us > 0xffffffffu ? 0xffffffffu : static_cast<uint32_t>(us);
     if (done[0] && done[1]) {
+        st->dmaBusyUncertain = false;
         ++st->audit.dcs_tx_ok;
         return true;
     }
+    // Bounded drain after timeout so a late DMA read cannot collide with a subsequent retry.
+    st->dmaBusyUncertain = !waitDualDsiCmdDmaIdle(st, 20u);
     ++st->audit.dcs_tx_fail;
     st->audit.last_err = -(int32_t)(0x100 + dcsCmd + (done[0] ? 0 : 0x1000) + (done[1] ? 0 : 0x2000));
-    IOLog("sheng disp standby: DCS 0x%02x timeout (vid=%u dsi0=%u dsi1=%u %llu us)\n",
-          dcsCmd, inVideoMode ? 1u : 0u, done[0] ? 1u : 0u, done[1] ? 1u : 0u, us);
+    IOLog("sheng disp standby: DCS 0x%02x timeout (vid=%u dsi0=%u dsi1=%u busy=%u %llu us)\n",
+          dcsCmd, inVideoMode ? 1u : 0u, done[0] ? 1u : 0u, done[1] ? 1u : 0u,
+          st->dmaBusyUncertain ? 1u : 0u, us);
     return false;
 }
 
@@ -435,32 +476,6 @@ constexpr uint32_t kDsiXmlDmaScheduleCtrl = 0x0fcu;   // physical 0x100 on DSI 6
 constexpr uint32_t kDsiDmaScheduleEnable = 1u << 28;
 // (vtotal - vsync_start) + vdisplay + 1 = (vsync + vbp) + vdisplay + 1.
 constexpr uint32_t kShengDmaScheduleLine = (2u + 138u) + 2032u + 1u;
-
-static bool waitDualDsiCmdDmaIdle(StandbyState *st, unsigned maxMs) {
-    const uint32_t busyMask = SHENG_DSI_STATUS0_CMD_BUSY | SHENG_DSI_STATUS0_DMA_BUSY;
-    for (unsigned ms = 0; ms <= maxMs; ++ms) {
-        bool idle = true;
-        for (unsigned i = 0; i < 2; ++i) {
-            const uintptr_t va = st->dsi[i].va;
-            if (rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_STATUS0)) & busyMask) {
-                idle = false;
-            }
-        }
-        if (idle) {
-            for (unsigned i = 0; i < 2; ++i) {
-                const uintptr_t va = st->dsi[i].va;
-                const uint32_t intr = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL));
-                if (intr & SHENG_DSI_IRQ_CMD_DMA_DONE) {
-                    wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL),
-                         sheng_dsi_intr_clear_word(intr, SHENG_DSI_IRQ_CMD_DMA_DONE));
-                }
-            }
-            return true;
-        }
-        if (ms < maxMs) IOSleep(1);
-    }
-    return false;
-}
 
 // Video-mode batched DCS long writes in high-speed mode, mirroring Linux
 // msm_dsi_host_cmd_tx() / dsi_cmd_dma_tx(). DSI 6G v2.2+ hardware DMA scheduling
@@ -842,6 +857,7 @@ bool executeEnterStandby(StandbyState *st, bool gateClocks, bool forSystemSleep)
     }
     dsiSwReset(st, 0u);
     dsiSwReset(st, 1u);
+    st->dmaBusyUncertain = false;
 
     // 4b. kern.unixnu_panel_bias_sleep: turn panel bias off once it is in SLEEP_IN and nothing scans out
     //     (ShengPanelPower.cpp; wake brings the panel up from cold). Use forSystemSleep captured under st->lock so a
