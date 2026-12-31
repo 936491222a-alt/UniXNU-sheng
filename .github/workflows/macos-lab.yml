@@ -215,12 +215,22 @@ jobs:
       - name: Verify combo core & GopFramebuffer capabilities
         run: |
           python3 - <<'PY'
+          import re
           from pathlib import Path
           rt = Path('UniXNU/scripts/build-boot-runtime.py').read_text(encoding='utf-8')
-          assert 'def stage_addon_tools(' in rt, 'UniXNU core missing #468 stage_addon_tools hook'
+          if not re.search(r'^def stage_addon_tools\(', rt, re.M):
+              raise SystemExit('UniXNU core missing #468 def stage_addon_tools(')
           disp = Path('UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp').read_text(encoding='utf-8')
-          for sym in ('sheng_dpu9_set_matrix', 'sheng_dpu9_get_matrix', 'setDigitalOutMode', 'hwVblankWatchdogAbs'):
-              assert sym in disp, f'GopFramebuffer missing required combo symbol: {sym}'
+          required = (
+              r'sheng_dpu9_set_matrix\s*\(',
+              r'sheng_dpu9_get_matrix\s*\(',
+              r'IOReturn\s+setDigitalOutMode\s*\(',
+              r'hwVblankWatchdogAbs\s*\(',
+              r'commitRefreshRateState\s*\(',
+          )
+          for pat in required:
+              if not re.search(pat, disp):
+                  raise SystemExit(f'GopFramebuffer missing required combo symbol pattern: {pat}')
           print('PASS: verified UniXNU #468 addon_tools + merged GopFramebuffer #35/#36 capabilities')
           PY
       - name: Check out NativeMetal sources

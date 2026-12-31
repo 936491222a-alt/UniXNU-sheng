@@ -53,16 +53,6 @@ static IOSimpleLock *ensureAlsServiceLock() {
     return created;
 }
 
-static ShengAlsHidService *acquireAlsHidService() {
-    IOSimpleLock *lock = ensureAlsServiceLock();
-    if (!lock) return nullptr;
-    IOSimpleLockLock(lock);
-    ShengAlsHidService *svc = gAlsHidService;
-    if (svc) svc->retain();
-    IOSimpleLockUnlock(lock);
-    return svc;
-}
-
 class ShengAlsHidService : public IOHIDEventService {
     OSDeclareDefaultStructors(ShengAlsHidService)
 
@@ -81,6 +71,7 @@ class ShengAlsHidService : public IOHIDEventService {
     uint32_t lastMlux = 0u;
     uint32_t lastLux = 0u;
     uint32_t lastKelvin = 0u;
+    uint64_t sampleGen = 0u;
     bool hasSample = false;
     bool stopping = false;
     uint32_t inFlight = 0u;
@@ -135,31 +126,28 @@ class ShengAlsHidService : public IOHIDEventService {
 
     void flushPending() {
         if (!stateLock) return;
-        uint32_t mlux = 0u;
-        uint32_t kelvin = 0u;
-        bool mlux_valid = false;
-        bool kelvin_valid = false;
-        IOLockLock(stateLock);
-        if (pendingMluxValid) {
-            mlux = pendingMlux;
-            pendingMluxValid = false;
-            mlux_valid = true;
-        }
-        if (pendingKelvinValid) {
-            kelvin = pendingKelvin;
-            pendingKelvinValid = false;
-            kelvin_valid = true;
-        }
-        IOLockUnlock(stateLock);
-        if (!mlux_valid && !kelvin_valid) return;
-
         const uint64_t ms = nowMs();
         bool emit = false;
         bool haveSample = false;
         uint32_t lux = 0u;
         uint32_t curMlux = 0u;
         uint32_t curKelvin = 0u;
+        uint64_t gen = 0u;
         IOLockLock(stateLock);
+        if (stopping) {
+            IOLockUnlock(stateLock);
+            return;
+        }
+        const bool mlux_valid = pendingMluxValid;
+        const bool kelvin_valid = pendingKelvinValid;
+        const uint32_t mlux = pendingMlux;
+        const uint32_t kelvin = pendingKelvin;
+        pendingMluxValid = false;
+        pendingKelvinValid = false;
+        if (!mlux_valid && !kelvin_valid) {
+            IOLockUnlock(stateLock);
+            return;
+        }
         if (mlux_valid) {
             lastMlux = mlux;
             lastLux = sheng_als_mlux_to_lux(mlux);
@@ -175,6 +163,7 @@ class ShengAlsHidService : public IOHIDEventService {
             haveSample = true;
             emit = sheng_als_hid_filter_accept_color(&filter, lux, curKelvin, ms) != 0;
         }
+        gen = sampleGen;
         IOLockUnlock(stateLock);
         if (!haveSample) return;
 
@@ -182,18 +171,32 @@ class ShengAlsHidService : public IOHIDEventService {
         native_als_hid_stats[7] = static_cast<int32_t>(curKelvin);
         if (!emit) return;
 
+        // Re-verify generation under stateLock before publishing properties/events so a
+        // concurrent invalidateSamples() or handleStop() cannot be overtaken by stale data.
+        IOLockLock(stateLock);
+        const bool stillValid = !stopping && (sampleGen == gen);
+        IOLockUnlock(stateLock);
+        if (!stillValid) return;
+
         setProperty("CurrentLux", static_cast<unsigned long long>(lux), 32);
         setProperty("CurrentLuxValue", static_cast<unsigned long long>(lux), 32);
         if (curKelvin > 0u) {
             setProperty("CurrentCCT", static_cast<unsigned long long>(curKelvin), 32);
+        } else {
+            removeProperty("CurrentCCT");
         }
         bool colored = false;
         IOHIDEvent *event = makeEvent(mach_absolute_time(), lux, curMlux, curKelvin, &colored);
         if (event) {
-            dispatchEvent(event, 0u);
+            IOLockLock(stateLock);
+            const bool dispatchOk = !stopping && (sampleGen == gen);
+            IOLockUnlock(stateLock);
+            if (dispatchOk) {
+                dispatchEvent(event, 0u);
+                native_als_hid_stats[2] = native_als_hid_stats[2] + 1;
+                if (colored) native_als_hid_stats[9] = native_als_hid_stats[9] + 1;
+            }
             event->release();
-            native_als_hid_stats[2] = native_als_hid_stats[2] + 1;
-            if (colored) native_als_hid_stats[9] = native_als_hid_stats[9] + 1;
         }
     }
 
@@ -391,15 +394,30 @@ public:
     void invalidateSamples() {
         if (!stateLock) return;
         IOLockLock(stateLock);
+        ++sampleGen;
         pendingMluxValid = false;
         pendingKelvinValid = false;
         hasSample = false;
+        lastMlux = 0u;
+        lastLux = 0u;
         lastKelvin = 0u;
+        memset(&filter, 0, sizeof(filter));
         IOLockUnlock(stateLock);
+        removeProperty("CurrentCCT");
     }
 };
 
 OSDefineMetaClassAndStructors(ShengAlsHidService, IOHIDEventService)
+
+static ShengAlsHidService *acquireAlsHidService() {
+    IOSimpleLock *lock = ensureAlsServiceLock();
+    if (!lock) return nullptr;
+    IOSimpleLockLock(lock);
+    ShengAlsHidService *svc = gAlsHidService;
+    if (svc) svc->retain();
+    IOSimpleLockUnlock(lock);
+    return svc;
+}
 
 extern "C" IOService *sheng_als_hid_allocate(void) {
     return new ShengAlsHidService;

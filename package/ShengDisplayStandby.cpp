@@ -55,6 +55,7 @@ struct StandbyState {
     IOBufferMemoryDescriptor *dmaDesc;
     uint32_t *dmaBuf;
     uint64_t dmaPa;
+    bool dmaBusyUncertain;
     IOLock *lock;
 
     // Saved live bootloader baseline registers (captured once before first sleep entry).
@@ -435,6 +436,32 @@ constexpr uint32_t kDsiDmaScheduleEnable = 1u << 28;
 // (vtotal - vsync_start) + vdisplay + 1 = (vsync + vbp) + vdisplay + 1.
 constexpr uint32_t kShengDmaScheduleLine = (2u + 138u) + 2032u + 1u;
 
+static bool waitDualDsiCmdDmaIdle(StandbyState *st, unsigned maxMs) {
+    const uint32_t busyMask = SHENG_DSI_STATUS0_CMD_BUSY | SHENG_DSI_STATUS0_DMA_BUSY;
+    for (unsigned ms = 0; ms <= maxMs; ++ms) {
+        bool idle = true;
+        for (unsigned i = 0; i < 2; ++i) {
+            const uintptr_t va = st->dsi[i].va;
+            if (rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_STATUS0)) & busyMask) {
+                idle = false;
+            }
+        }
+        if (idle) {
+            for (unsigned i = 0; i < 2; ++i) {
+                const uintptr_t va = st->dsi[i].va;
+                const uint32_t intr = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL));
+                if (intr & SHENG_DSI_IRQ_CMD_DMA_DONE) {
+                    wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL),
+                         sheng_dsi_intr_clear_word(intr, SHENG_DSI_IRQ_CMD_DMA_DONE));
+                }
+            }
+            return true;
+        }
+        if (ms < maxMs) IOSleep(1);
+    }
+    return false;
+}
+
 // Video-mode batched DCS long writes in high-speed mode, mirroring Linux
 // msm_dsi_host_cmd_tx() / dsi_cmd_dma_tx(). DSI 6G v2.2+ hardware DMA scheduling
 // targets the first VFP line so the panel command lands inside the current
@@ -445,6 +472,16 @@ constexpr uint32_t kShengDmaScheduleLine = (2u + 138u) + 2032u + 1u;
 int sendDualDsiVideoDcsLongBatch(StandbyState *st, const uint8_t *packets, uint32_t bytes) {
     if (!st->dmaBuf || !st->dmaPa || !st->dsi[0].va || !st->dsi[1].va ||
         !packets || !bytes || (bytes & 3u) || bytes > 1024u) return -1;
+    // Refuse to overwrite the shared DMA page if a prior timed-out TX has not gone idle.
+    if (st->dmaBusyUncertain || !waitDualDsiCmdDmaIdle(st, 5u)) {
+        if (!waitDualDsiCmdDmaIdle(st, 20u)) {
+            st->dmaBusyUncertain = true;
+            ++st->audit.dcs_tx_fail;
+            st->audit.last_err = -0x201;
+            return -4;
+        }
+        st->dmaBusyUncertain = false;
+    }
     const uint64_t t0 = mach_absolute_time();
     memcpy(st->dmaBuf, packets, bytes);
     for (uint32_t line = 0; line < bytes; line += 64u) {
@@ -512,13 +549,16 @@ int sendDualDsiVideoDcsLongBatch(StandbyState *st, const uint8_t *packets, uint3
     const uint64_t us = elapsedUs(t0);
     st->audit.last_dcs_us = us > 0xffffffffu ? 0xffffffffu : static_cast<uint32_t>(us);
     if (done[0] && done[1]) {
+        st->dmaBusyUncertain = false;
         ++st->audit.dcs_tx_ok;
         return 0;
     }
+    // Bounded drain after timeout so a late DMA read cannot collide with a subsequent retry.
+    st->dmaBusyUncertain = !waitDualDsiCmdDmaIdle(st, 20u);
     ++st->audit.dcs_tx_fail;
     st->audit.last_err = -0x200;
-    IOLog("sheng panel frc: DCS timeout (dsi0=%u dsi1=%u %llu us)\n",
-          done[0] ? 1u : 0u, done[1] ? 1u : 0u, us);
+    IOLog("sheng panel frc: DCS timeout (dsi0=%u dsi1=%u busy=%u %llu us)\n",
+          done[0] ? 1u : 0u, done[1] ? 1u : 0u, st->dmaBusyUncertain ? 1u : 0u, us);
     return -4;
 }
 

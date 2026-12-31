@@ -475,19 +475,22 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
                      rm[0], rm[1], rm[2], rm[3], rm[4], rm[5]);
     if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
-  if (&native_als_cct_raw_len && native_als_cct_raw_len > 0 && &native_als_cct_raw) {
-    static const char hexd[] = "0123456789abcdef";
-    char raw_hex[65];
-    const int raw_len = native_als_cct_raw_len < 32 ? native_als_cct_raw_len : 32;
-    for (int i = 0; i < raw_len; ++i) {
-      const unsigned b = native_als_cct_raw[i];
-      raw_hex[i * 2] = hexd[(b >> 4) & 15u];
-      raw_hex[i * 2 + 1] = hexd[b & 15u];
+  if (&native_als_cct_raw_len && &native_als_cct_raw) {
+    const int raw_len_snap = (int)__atomic_load_n(&native_als_cct_raw_len, __ATOMIC_ACQUIRE);
+    if (raw_len_snap > 0) {
+      static const char hexd[] = "0123456789abcdef";
+      char raw_hex[65];
+      const int raw_len = raw_len_snap > 32 ? 32 : raw_len_snap;
+      for (int i = 0; i < raw_len; ++i) {
+        const unsigned b = (unsigned)__atomic_load_n(&native_als_cct_raw[i], __ATOMIC_RELAXED);
+        raw_hex[i * 2] = hexd[(b >> 4) & 15u];
+        raw_hex[i * 2 + 1] = hexd[b & 15u];
+      }
+      raw_hex[raw_len * 2] = 0;
+      static const char f_cctraw[] BDE_DC = "cct-raw: len=%d hex=%s\n";
+      int n = snprintf(text + at, cap - at, f_cctraw, raw_len_snap, raw_hex);
+      if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
     }
-    raw_hex[raw_len * 2] = 0;
-    static const char f_cctraw[] BDE_DC = "cct-raw: len=%d hex=%s\n";
-    int n = snprintf(text + at, cap - at, f_cctraw, native_als_cct_raw_len, raw_hex);
-    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
   if (&native_als_ev_stats) {
     static const char f_alsev[] BDE_DC =
@@ -1069,7 +1072,8 @@ static int unixnu_dpu9_pcc_gamma SYSCTL_HANDLER_ARGS {
   if (auth) return auth;
   if (value < 0 || value > 1) return EINVAL;
   if (!&sheng_dpu9_set_pcc_gamma) return ENOTSUP;
-  return sheng_dpu9_set_pcc_gamma((int32_t)value) == 0 ? 0 : EINVAL;
+  const int rc = sheng_dpu9_set_pcc_gamma((int32_t)value);
+  return rc == 0 ? 0 : (rc > 0 ? rc : EINVAL);
 }
 static const char d_dpu9_pcc_gamma[] BDE_DC =
   "DPU9 DSPP PCC gamma adaptation (1=linear->sRGB LUT, 0=raw linear)";
@@ -1086,7 +1090,8 @@ static int unixnu_dpu9_pcc_mask SYSCTL_HANDLER_ARGS {
   if (auth) return auth;
   if (value < 0 || value > 3) return EINVAL;
   if (!&sheng_dpu9_set_pcc_mask) return ENOTSUP;
-  return sheng_dpu9_set_pcc_mask((int32_t)value) == 0 ? 0 : EINVAL;
+  const int rc = sheng_dpu9_set_pcc_mask((int32_t)value);
+  return rc == 0 ? 0 : (rc > 0 ? rc : EINVAL);
 }
 static const char d_dpu9_pcc_mask[] BDE_DC =
   "DPU9 DSPP PCC address mask (bit0=DSPP0@0x54000, bit1=DSPP1)";

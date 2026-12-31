@@ -290,6 +290,10 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
         if (self->_started && !self->_useKernelVkbd && ![pref isEqualToString:@"cgevent"]) {
             NSString *vkbdDiag = nil;
             if ([self setupKernelVkbdDeviceOnQueue:&vkbdDiag]) {
+                // Flush any held CGEvent keys/modifiers before switching injection backends.
+                if (self->_cgPrevMods != 0 || self->_cgPrevKeys.count > 0) {
+                    [self sendCGEventWithMods:0 keys:NULL count:0];
+                }
                 if (self->_useIOHID && self->_vkDev) {
                     if (self->_vkNeedsCancel) IOHIDUserDeviceCancel(self->_vkDev);
                     CFRelease(self->_vkDev);
@@ -319,48 +323,37 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
         _kbdHidDev = NULL;
     }
 
-    // Gather candidate IOHIDDeviceRefs from two independent paths:
-    //  (a) IOHIDManager matching VID/PID (OPPO's proven path),
-    //  (b) direct IORegistry services with "ShengVkbd"=Yes or class ShengVkbdDevice.
+    // Strictly enumerate ONLY the kernel ShengVkbdDevice control service (never match
+    // arbitrary HID devices by VID/PID alone, so login keystrokes cannot leak to another device).
     NSMutableArray *candidates = [NSMutableArray array];
+    NSMutableSet<NSNumber *> *seenRegIDs = [NSMutableSet set];
     NSMutableString *diag = [NSMutableString string];
 
-    IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
-    if (mgr) {
-        NSDictionary *match = @{
-            @(kIOHIDVendorIDKey): @(0x27c6),
-            @(kIOHIDProductIDKey): @(0x9969),
-        };
-        IOHIDManagerSetDeviceMatching(mgr, (__bridge CFDictionaryRef)match);
-        IOReturn mkr = IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone);
-        [diag appendFormat:@"mgrOpen=0x%x ", mkr];
-        if (mkr == kIOReturnSuccess) {
-            CFSetRef set = IOHIDManagerCopyDevices(mgr);
-            if (set) {
-                CFIndex n = CFSetGetCount(set);
-                const void **vals = (const void **)calloc((size_t)MAX(n, 1), sizeof(void *));
-                CFSetGetValues(set, vals);
-                for (CFIndex i = 0; i < n; i++) {
-                    [candidates addObject:(__bridge id)vals[i]];
-                }
-                free(vals);
-                CFRelease(set);
-            }
-        }
-        [diag appendFormat:@"mgrN=%lu ", (unsigned long)candidates.count];
-        CFRelease(mgr);
-    }
-
     io_iterator_t it = IO_OBJECT_NULL;
-    kern_return_t skr = IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDDevice"), &it);
+    kern_return_t skr = IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("ShengVkbdDevice"), &it);
     int regN = 0;
     if (skr == KERN_SUCCESS && it != IO_OBJECT_NULL) {
         io_service_t service;
         while ((service = IOIteratorNext(it)) != IO_OBJECT_NULL) {
+            BOOL conforms = IOObjectConformsTo(service, "ShengVkbdDevice") != 0;
             CFTypeRef sVkbd = IORegistryEntryCreateCFProperty(service, CFSTR("ShengVkbdCtrl"), kCFAllocatorDefault, 0);
-            BOOL isOurs = (sVkbd && CFGetTypeID(sVkbd) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)sVkbd));
+            BOOL isCtrl = (sVkbd && CFGetTypeID(sVkbd) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)sVkbd));
             if (sVkbd) CFRelease(sVkbd);
-            if (isOurs) {
+
+            CFTypeRef vidObj = IORegistryEntryCreateCFProperty(service, CFSTR(kIOHIDVendorIDKey), kCFAllocatorDefault, 0);
+            CFTypeRef pidObj = IORegistryEntryCreateCFProperty(service, CFSTR(kIOHIDProductIDKey), kCFAllocatorDefault, 0);
+            int32_t vid = 0, pid = 0;
+            BOOL vidOk = (vidObj && CFGetTypeID(vidObj) == CFNumberGetTypeID() &&
+                          CFNumberGetValue((CFNumberRef)vidObj, kCFNumberSInt32Type, &vid) && vid == 0x27c6);
+            BOOL pidOk = (pidObj && CFGetTypeID(pidObj) == CFNumberGetTypeID() &&
+                          CFNumberGetValue((CFNumberRef)pidObj, kCFNumberSInt32Type, &pid) && pid == 0x9969);
+            if (vidObj) CFRelease(vidObj);
+            if (pidObj) CFRelease(pidObj);
+
+            uint64_t regID = 0;
+            BOOL hasRegID = (IORegistryEntryGetRegistryEntryID(service, &regID) == KERN_SUCCESS);
+            if (conforms && isCtrl && vidOk && pidOk && hasRegID && ![seenRegIDs containsObject:@(regID)]) {
+                [seenRegIDs addObject:@(regID)];
                 IOHIDDeviceRef dev = IOHIDDeviceCreate(kCFAllocatorDefault, service);
                 if (dev) {
                     [candidates addObject:(__bridge id)dev];
@@ -372,20 +365,15 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
         }
         IOObjectRelease(it);
     }
-    [diag appendFormat:@"regN=%d total=%lu ", regN, (unsigned long)candidates.count];
+    [diag appendFormat:@"skr=0x%x regN=%d ", skr, regN];
 
-    // Deduplicate by pointer and try opening each.
-    NSMutableSet<NSValue *> *seen = [NSMutableSet set];
     IOReturn lastOpen = kIOReturnNotFound;
     for (id obj in candidates) {
         IOHIDDeviceRef dev = (__bridge IOHIDDeviceRef)obj;
-        NSValue *key = [NSValue valueWithPointer:(const void *)dev];
-        if ([seen containsObject:key]) continue;
-        [seen addObject:key];
 
         IOReturn orc = IOHIDDeviceOpen(dev, kIOHIDOptionsTypeNone);
         lastOpen = orc;
-        if (orc == kIOReturnSuccess || orc == kIOReturnExclusiveAccess) {
+        if (orc == kIOReturnSuccess) {
             // Zero-key release packet verifies Feature 7 setReport without typing anything.
             uint8_t probe[12] = {7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
             IOReturn pkr = IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature, 7, probe, sizeof(probe));
@@ -426,6 +414,10 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
     _lastVkbdRetryMs = nowMs;
     NSString *vkbdDiag = nil;
     if ([self setupKernelVkbdDeviceOnQueue:&vkbdDiag]) {
+        // Flush any held CGEvent keys/modifiers before switching injection backends.
+        if (_cgPrevMods != 0 || _cgPrevKeys.count > 0) {
+            [self sendCGEventWithMods:0 keys:NULL count:0];
+        }
         if (_useIOHID && _vkDev) {
             if (_vkNeedsCancel) IOHIDUserDeviceCancel(_vkDev);
             CFRelease(_vkDev);

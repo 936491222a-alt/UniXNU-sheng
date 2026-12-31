@@ -300,7 +300,9 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
         native_als_stats[6]++;
         native_als_stats[8] = (int32_t)mlux;
 
-        if (&sheng_als_hid_report_lux) sheng_als_hid_report_lux(mlux);
+        if (&sheng_als_hid_report_lux && __atomic_load_n(&gAls.display_active, __ATOMIC_ACQUIRE) != 0u) {
+            sheng_als_hid_report_lux(mlux);
+        }
 
         int32_t target_16_16 = 0;
         const int update = sheng_als_ctrl_sample(&gAls.ctrl, mlux, now_ms(), &target_16_16);
@@ -327,8 +329,13 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
         native_als_cct_stats[9] = (int32_t)ev.accuracy;
         const uint32_t raw_count = ev.standard_payload_len < sizeof(native_als_cct_raw)
                                  ? ev.standard_payload_len : (uint32_t)sizeof(native_als_cct_raw);
-        for (uint32_t i = 0u; i < raw_count; i++) native_als_cct_raw[i] = ev.standard_payload[i];
-        native_als_cct_raw_len = (int32_t)ev.standard_payload_len;
+        for (uint32_t i = 0u; i < raw_count; i++) {
+            __atomic_store_n(&native_als_cct_raw[i], ev.standard_payload[i], __ATOMIC_RELAXED);
+        }
+        for (uint32_t i = raw_count; i < (uint32_t)sizeof(native_als_cct_raw); i++) {
+            __atomic_store_n(&native_als_cct_raw[i], 0u, __ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&native_als_cct_raw_len, (int32_t)raw_count, __ATOMIC_RELEASE);
         for (uint32_t i = 0u; i < count; i++) {
             native_als_cct_bits[i] = ev.data_bits[i];
             uint32_t milli = 0u;
@@ -342,8 +349,10 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
         const int32_t kelvin0 = milli0 >= 0 ? (milli0 + 500) / 1000 : -1;
         native_als_cct_stats[10] = milli0;
         native_als_cct_stats[11] = kelvin0;
-        if (kelvin0 > 0 && &sheng_als_hid_report_cct)
+        if (kelvin0 > 0 && &sheng_als_hid_report_cct &&
+            __atomic_load_n(&gAls.display_active, __ATOMIC_ACQUIRE) != 0u) {
             sheng_als_hid_report_cct((uint32_t)kelvin0);
+        }
         native_als_cct_stats[5]++;
         native_als_cct_stats[0] = 5;
         return;

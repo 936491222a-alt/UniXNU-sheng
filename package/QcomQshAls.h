@@ -427,7 +427,7 @@ static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, Qs
                         for (size_t k = 0; k < cnt && ev_data_count < QSH_MAX_SENSOR_VALUES; k++) {
                             ev_bits[ev_data_count++] = qsh_rd32(fp + k * 4u);
                         }
-                        ev_has_data = 1u;
+                        if (ev_data_count > 0u) ev_has_data = 1u;
                     } else if (df == 1u && dw == QSHPB_WT_I32) {
                         uint32_t bits = 0;
                         if (qshpb_get_fixed32(&dr, dw, &bits) != QSHPB_OK) return -1;

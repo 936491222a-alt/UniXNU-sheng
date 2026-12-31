@@ -138,6 +138,7 @@ class ShengBattery : public IOPMPowerSource {
     uint8_t lastSmartChgMode = 0, lastSmartChgPct = 0;
     ShengBatteryThermalBypass thermalBypassState = {};
     bool chargeThermalEnabled = true, adc5Probed = false, chargeThermalArmed = false, systemSleeping = false;
+    bool ctWakeForcePushPending = false;
     uint8_t adc5ProbeCode = 0;
     IOMemoryMap *adc5ObsMap = nullptr, *adc5WrMap = nullptr;
     struct sheng_adc5_dev adc5Dev = {};
@@ -534,7 +535,7 @@ class ShengBattery : public IOPMPowerSource {
         }
     }
 
-    void stepChargeThermal(bool externalConnected, bool forcePanelOff = false) {
+    void stepChargeThermal(bool externalConnected, bool forcePanelOff = false, bool forcePush = false) {
         if (!chargeThermalEnabled || !wasUp) return;
         const uint64_t now = chargeNowMs();
         const uint32_t dtMs = (lastCtMs != 0u && now >= lastCtMs)
@@ -578,13 +579,17 @@ class ShengBattery : public IOPMPowerSource {
             ctTicks++;
         } else {
             lastBoardTherms = {};
+            ctWakeForcePushPending = false;
         }
 
         ShengCtOutput out = {};
         sheng_ct_step(&chargeThermal, &in, &out);
-        if (out.write_due) {
+        const bool haveValidTemps = externalConnected && (in.battery_mc != SHENG_CT_TEMP_NONE || in.board_valid != 0u);
+        const bool mustPush = out.write_due || ((forcePush || ctWakeForcePushPending) && haveValidTemps);
+        if (mustPush) {
             sheng_battmgr_set_thermal_level(&bm, (int)out.thermal_level);
             sheng_battmgr_set_fcc_ua(&bm, out.fcc_ua);
+            if (haveValidTemps) ctWakeForcePushPending = false;
             const uint32_t fccMa = out.fcc_ua / 1000u;
             if (out.profile != lastCtProfile || out.thermal_level != lastCtLevel || fccMa != lastCtFccMa) {
                 lastCtProfile = out.profile;
@@ -1050,9 +1055,11 @@ class ShengBattery : public IOPMPowerSource {
                 self->pendingSleepSeq = 0;
                 if (self->wasUp) {
                     // Invalidate any stale sleep CHG_ONLY targets before refresh/pump so wake never
-                    // retries an outdated sleep thermal/FCC goal; recompute awake policy immediately.
+                    // retries an outdated sleep thermal/FCC goal; mark ctWakeForcePushPending so
+                    // recomputed awake limits are always re-posted (and deduplicated by ADSP ACK).
                     sheng_battmgr_set_thermal_level(&self->bm, -1);
                     sheng_battmgr_set_fcc_ua(&self->bm, 0u);
+                    self->ctWakeForcePushPending = true;
                     if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)
                         self->auth.due_ms = chargeNowMs();
                     if (sheng_dp_altmode_start && self->panTimer && !self->panAcked) {
@@ -1063,7 +1070,7 @@ class ShengBattery : public IOPMPowerSource {
                     sheng_battmgr_refresh(&self->bm, 1);
                     self->observeCable();
                     if (self->chargeThermalEnabled && self->lastExternal == 1) {
-                        self->stepChargeThermal(true, false);
+                        self->stepChargeThermal(true, false, true);
                     }
                     self->updateChargeThermalTimer(self->lastExternal == 1);
                     self->pump();

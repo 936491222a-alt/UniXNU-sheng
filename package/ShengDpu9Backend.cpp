@@ -492,6 +492,29 @@ static void kCancelDeferredStop(void *) {
 IOLock *gDpu9HwLock = nullptr;
 inline void hwLock() { IOLockLock(gDpu9HwLock); }
 inline void hwUnlock() { IOLockUnlock(gDpu9HwLock); }
+static inline IOLock *tryAcquireHwLock() {
+    IOLock *lock = __atomic_load_n(&gDpu9HwLock, __ATOMIC_ACQUIRE);
+    if (!lock) return nullptr;
+    IOLockLock(lock);
+    return lock;
+}
+
+struct RefreshStandbyGuard {
+    bool active = false;
+    RefreshStandbyGuard() {
+        if (&sheng_display_standby_refresh_enter != nullptr) {
+            active = sheng_display_standby_refresh_enter();
+        } else {
+            active = true;
+        }
+    }
+    ~RefreshStandbyGuard() {
+        if (active && &sheng_display_standby_refresh_exit != nullptr) {
+            sheng_display_standby_refresh_exit();
+        }
+    }
+    bool entered() const { return active; }
+};
 
 // Lock-free DISP_CC physical MMIO guard (paired with ShengDisplayStandby gateDispCcClocks()
 // mmioUsers drain). Never hold across sleepOutsideHwLock() or notifyGpuScanoutReleased().
@@ -820,6 +843,7 @@ struct Dpu9State {
     uint32_t refreshFrcFail = 0u;
     uint32_t refreshFrcLastErr = 0u;
     bool refreshFault = false;
+    bool coldResetReplayPending = false;
 };
 
 Dpu9State gDpu9;
@@ -1941,6 +1965,45 @@ static void programCtl0Mixers(Dpu9State &st, const sm8550_dpu9::rm::Plan &plan,
     }
 }
 
+static void replayColdResetFrcLocked(Dpu9State &st, bool clearOnFailure, bool mmioAlreadyHeld) {
+    if (&sheng_display_standby_consume_cold_reset != nullptr &&
+        sheng_display_standby_consume_cold_reset()) {
+        st.coldResetReplayPending = true;
+    }
+    if (!st.coldResetReplayPending) return;
+    if (refreshFrcGroup(st.refreshHz) == 0u) {
+        st.coldResetReplayPending = false;
+        return;
+    }
+    RefreshStandbyGuard standbyGuard;
+    if (!standbyGuard.entered()) return;
+    if (!mmioAlreadyHeld) {
+        DpuMmioGuard mmio;
+        if (!mmio.entered()) return;
+        if (&sheng_display_standby_panel_frc_post &&
+            sheng_display_standby_panel_frc_post(st.refreshHz) == 0) {
+            ++st.refreshFrcOk;
+            st.coldResetReplayPending = false;
+            st.refreshFault = false;
+        } else {
+            ++st.refreshFrcFail;
+            st.refreshFault = true;
+            if (clearOnFailure) st.coldResetReplayPending = false;
+        }
+        return;
+    }
+    if (&sheng_display_standby_panel_frc_post &&
+        sheng_display_standby_panel_frc_post(st.refreshHz) == 0) {
+        ++st.refreshFrcOk;
+        st.coldResetReplayPending = false;
+        st.refreshFault = false;
+    } else {
+        ++st.refreshFrcFail;
+        st.refreshFault = true;
+        if (clearOnFailure) st.coldResetReplayPending = false;
+    }
+}
+
 static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st) return false;
@@ -2110,20 +2173,7 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     // now latched the prior mask, retire/promote it; otherwise keep pendingFlushMask and
     // slot protection intact so present/poll cannot drop protection on a still-scanning buffer.
     st->refreshHz = refreshModeForHz(hz) ? hz : kShengDefaultHz;
-    const bool coldReset = (&sheng_display_standby_consume_cold_reset != nullptr) &&
-                           sheng_display_standby_consume_cold_reset();
-    if (coldReset && refreshFrcGroup(st->refreshHz) != 0u) {
-        if (&sheng_display_standby_panel_frc_post &&
-            sheng_display_standby_panel_frc_post(st->refreshHz) == 0) {
-            ++st->refreshFrcOk;
-            st->refreshFault = false;
-        } else {
-            ++st->refreshFrcFail;
-            st->refreshFault = true;
-        }
-    } else if (!coldReset) {
-        st->refreshFault = false;
-    }
+    replayColdResetFrcLocked(*st, false, true);
     st->started = true;
     st->hasLayout = false;
     if (st->stopNeedsDetach) {
@@ -2398,6 +2448,11 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
     hwLock();
     if (!st->started) { hwUnlock(); return false; }
 
+    // If the panel woke from cold reset without calling dpu9Start() (normal wake takes
+    // blank(false) -> present()), replay non-60/120 Hz panel FRC before entering the frame
+    // commit path (keeps RefreshStandbyGuard -> DpuMmioGuard ordering consistent).
+    replayColdResetFrcLocked(*st, true, false);
+
     DpuMmioGuard mmio;
     if (!mmio.entered()) { hwUnlock(); return false; }
 
@@ -2600,6 +2655,7 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
     } else {
         st->blanked = false;
         st->hasLayout = false; // force full re-program on next present
+        replayColdResetFrcLocked(*st, false, false);
     }
     syncUbwcDiag();
     hwUnlock();
@@ -2630,6 +2686,17 @@ static bool dpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
     }
     const bool hadDeferred = st->deferredStopScheduled || st->deferredStopEpoch != 0u;
     completeLatchedCommitLocked(*st, wake);
+    if (st->started && !st->blanked && !st->stopPendingClear && !st->blankPendingClear &&
+        st->pendingFlushMask == 0u && st->io.rdMdp && st->io.wrMdp && mmio.entered()) {
+        const uint32_t ctl = sm8550_dpu9::ctlBase(0u);
+        if (st->io.rdMdp(st->io.cookie, ctl + sm8550_dpu9::kCtlFlush) == 0u) {
+            const uint32_t dsppFlush = applyPendingPcc();
+            if (dsppFlush != 0u) {
+                st->io.wrMdp(st->io.cookie, ctl + sm8550_dpu9::kCtlFlush, dsppFlush);
+                if (st->io.barrier) st->io.barrier(st->io.cookie);
+            }
+        }
+    }
     if (hadDeferred && !st->deferredStopScheduled && !st->stopPendingClear && !st->stopNeedsDetach &&
         st->io.cancelDeferredStop) {
         st->io.cancelDeferredStop(st->io.cookie);
@@ -2841,7 +2908,10 @@ static uint32_t dpu9SwitchRefreshLocked(Dpu9State &st, const RefreshMode &target
         frame0 = readFramePairLocked(st);
     }
 
+    // Phase A: Read and pre-validate ALL DSI links and ALL MDP INTF timings before writing
+    // any hardware register so a link-1 or INTF mismatch leaves DSI/MDP completely untouched.
     uint32_t dsiActiveH[2]{}, dsiActiveV[2]{}, dsiTotal[2]{}, dsiActiveHsync[2]{}, dsiVsyncHpos[2]{}, dsiVsyncVpos[2]{};
+    uint32_t savedIntfHsync[2]{};
     for (unsigned l = 0u; l < links; ++l) {
         dsiActiveH[l] = st.io.rdDsi(st.io.cookie, l, kDsiActiveH);
         dsiActiveV[l] = st.io.rdDsi(st.io.cookie, l, kDsiActiveV);
@@ -2850,12 +2920,20 @@ static uint32_t dpu9SwitchRefreshLocked(Dpu9State &st, const RefreshMode &target
         dsiVsyncHpos[l] = st.io.rdDsi(st.io.cookie, l, kDsiVsyncHpos);
         dsiVsyncVpos[l] = st.io.rdDsi(st.io.cookie, l, kDsiVsyncVpos);
         if (((dsiTotal[l] & 0xffffu) + 1u) != currentHtotal || ((dsiTotal[l] >> 16) + 1u) != currentVtotal) {
-            for (unsigned c = 0u; c < l; ++c) {
-                st.io.wrDsi(st.io.cookie, c, kDsiTimingFlush, 0u);
-                st.io.wrDsi(st.io.cookie, c, kDsiTimingDb, 0u);
-            }
             return 5u;
         }
+    }
+    for (unsigned i = 0u; i < links; ++i) {
+        const uint32_t base = i ? sm8550_dpu9::kIntf2Base : sm8550_dpu9::kIntf1Base;
+        savedIntfHsync[i] = st.io.rdMdp(st.io.cookie, base + kIntfHsyncCtl);
+        const uint32_t savedPeriod = st.io.rdMdp(st.io.cookie, base + kIntfVsyncPeriod);
+        if ((savedIntfHsync[i] >> 16) != currentHtotal || savedPeriod != period) {
+            return 5u;
+        }
+    }
+
+    // Phase B: All preconditions verified; program DSI links and MDP INTF atomically.
+    for (unsigned l = 0u; l < links; ++l) {
         st.io.wrDsi(st.io.cookie, l, kDsiTimingDb, 1u);
         if (st.io.barrier) st.io.barrier(st.io.cookie);
         st.io.wrDsi(st.io.cookie, l, kDsiActiveH, dsiActiveH[l]);
@@ -2866,27 +2944,13 @@ static uint32_t dpu9SwitchRefreshLocked(Dpu9State &st, const RefreshMode &target
         st.io.wrDsi(st.io.cookie, l, kDsiVsyncVpos, dsiVsyncVpos[l]);
         st.io.wrDsi(st.io.cookie, l, kDsiTimingFlush, 1u);
     }
-
-    for (unsigned i = 0u; i < links; ++i) {
-        const uint32_t base = i ? sm8550_dpu9::kIntf2Base : sm8550_dpu9::kIntf1Base;
-        const uint32_t savedHsync = st.io.rdMdp(st.io.cookie, base + kIntfHsyncCtl);
-        const uint32_t savedPeriod = st.io.rdMdp(st.io.cookie, base + kIntfVsyncPeriod);
-        if ((savedHsync >> 16) != currentHtotal || savedPeriod != period) {
-            for (unsigned l = 0u; l < links; ++l) {
-                st.io.wrDsi(st.io.cookie, l, kDsiTimingFlush, 0u);
-                st.io.wrDsi(st.io.cookie, l, kDsiTimingDb, 0u);
-            }
-            return 5u;
-        }
-    }
     const uint32_t vsyncPulse = kShengVsyncWidth * target.htotal;
     const uint32_t displayVStart = kShengVblankLines * target.htotal;
     const uint32_t displayVEnd = (kShengPanelHeight + kShengVblankLines) * target.htotal - 1u;
     const uint32_t progFetchStart = (target.vtotal - 1u) * target.htotal + 1u;
     for (unsigned i = 0u; i < links; ++i) {
         const uint32_t base = i ? sm8550_dpu9::kIntf2Base : sm8550_dpu9::kIntf1Base;
-        const uint32_t savedHsync = st.io.rdMdp(st.io.cookie, base + kIntfHsyncCtl);
-        st.io.wrMdp(st.io.cookie, base + kIntfHsyncCtl, (target.htotal << 16) | (savedHsync & 0xffffu));
+        st.io.wrMdp(st.io.cookie, base + kIntfHsyncCtl, (target.htotal << 16) | (savedIntfHsync[i] & 0xffffu));
         st.io.wrMdp(st.io.cookie, base + kIntfVsyncPeriod, target.vtotal * target.htotal);
         st.io.wrMdp(st.io.cookie, base + kIntfVsyncPulseWidth, vsyncPulse);
         st.io.wrMdp(st.io.cookie, base + kIntfDisplayVStart, displayVStart);
@@ -2921,23 +2985,6 @@ static uint32_t dpu9FinishRefreshLocked(Dpu9State &st, const RefreshLatch &latch
     st.refreshLastDsiTotal = st.io.rdDsi(st.io.cookie, 0u, kDsiTotal);
     return 0u;
 }
-
-struct RefreshStandbyGuard {
-    bool active = false;
-    RefreshStandbyGuard() {
-        if (&sheng_display_standby_refresh_enter != nullptr) {
-            active = sheng_display_standby_refresh_enter();
-        } else {
-            active = true;
-        }
-    }
-    ~RefreshStandbyGuard() {
-        if (active && &sheng_display_standby_refresh_exit != nullptr) {
-            sheng_display_standby_refresh_exit();
-        }
-    }
-    bool entered() const { return active; }
-};
 
 static bool panelFrcRcTouchedHw(int rc) {
     // 0 = dual-DSI TX succeeded; -4 = hardware DMA TX was armed on DSI links and timed out
@@ -3051,6 +3098,7 @@ static bool dpu9SetRefreshRate(void *ctx, uint32_t hz) {
         if (switching && st->refreshHz == oldHz) ++st->refreshSwitches;
         st->refreshHz = hz;
         st->refreshFault = false;
+        st->coldResetReplayPending = false;
     } else {
         if (!latch.pending &&
             ((latch.preCalled && panelFrcRcTouchedHw(latch.preRc)) ||
@@ -3304,8 +3352,9 @@ volatile uint32_t native_dpu9_lm1_diag[2];
 volatile int32_t native_dpu9_ubwc_mode = 0;
 
 static void tryCommitPendingPccImmediate() {
+    IOLock *lock = tryAcquireHwLock();
+    if (!lock) return;
     Dpu9State &st = gDpu9;
-    hwLock();
     if (st.started && !st.blanked && !st.stopPendingClear && !st.blankPendingClear &&
         st.pendingFlushMask == 0u && st.io.rdMdp && st.io.wrMdp) {
         DpuMmioGuard mmio;
@@ -3318,7 +3367,7 @@ static void tryCommitPendingPccImmediate() {
             }
         }
     }
-    hwUnlock();
+    IOLockUnlock(lock);
 }
 
 // IOMobileFramebufferLegacy color matrix entry points called by GopFramebuffer's
@@ -4029,7 +4078,7 @@ void sheng_dpu9_backend_probe(void) {
         }
 #endif
         gUbwcLock = registry;
-        gDpu9HwLock = hardware;
+        __atomic_store_n(&gDpu9HwLock, hardware, __ATOMIC_RELEASE);
     }
 #ifndef SHENG_DPU9_HOST_TEST
     (void)ensurePccLock();

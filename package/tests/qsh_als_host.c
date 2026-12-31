@@ -739,6 +739,25 @@ static void test_batched_std_events(void)
     CHECK(parsed.data_bits[0] == f32_bits(6500.0f));
     CHECK(parsed.accuracy == 3u);
     CHECK(parsed.standard_payload_len == w2.pos && memcmp(parsed.standard_payload, p2, w2.pos) == 0);
+
+    /* A newer-timestamp STD_SENSOR_EVENT with an empty packed field (flen == 0)
+     * must NOT clobber the valid earlier sensor snapshot in the same batch. */
+    uint8_t p_empty[8];
+    qshpb_writer we;
+    qshpb_writer_init(&we, p_empty, sizeof p_empty);
+    qshpb_put_bytes(&we, 1u, (const uint8_t *)"", 0u);
+    qshpb_submsg_begin(&w, 2u, &m);
+    qshpb_put_fixed32(&w, 1u, QSH_MSGID_STD_SENSOR_EVENT);
+    qshpb_put_fixed64(&w, 2u, 3000ull);
+    qshpb_put_bytes(&w, 3u, p_empty, we.pos);
+    qshpb_submsg_end(&w, m);
+    CHECK(w.err == QSHPB_OK);
+
+    memset(&parsed, 0, sizeof parsed);
+    CHECK(qsh_pb_parse_client_event(pb, w.pos, &parsed) == 0);
+    CHECK(parsed.has_sensor_data == 1u && parsed.data_count == 1u);
+    CHECK(parsed.data_bits[0] == f32_bits(6500.0f));
+    CHECK(parsed.accuracy == 3u);
 }
 
 int main(void)

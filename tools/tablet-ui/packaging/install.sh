@@ -66,23 +66,68 @@ pkill_if_running() {
 echo "==> [1/5] Installing ${APP_NAME} to /Applications (root:wheel, atomic)"
 STAGE_DIR=$(/usr/bin/mktemp -d "/Applications/.${APP_NAME}.stage.XXXXXX")
 BACKUP_DIR=""
+INSTALL_COMMITTED=0
 cleanup_stage() {
+    trap '' EXIT INT TERM
+    if [ "$INSTALL_COMMITTED" -ne 1 ] && [ -n "${BACKUP_DIR:-}" ] && [ -d "$BACKUP_DIR/$APP_NAME" ]; then
+        if [ -d "/Applications/$APP_NAME" ] && [ ! -L "/Applications/$APP_NAME" ]; then
+            # Replace partially installed new bundle with previous backup.
+            FAIL_DIR=$(/usr/bin/mktemp -d "/Applications/.${APP_NAME}.failed.XXXXXX" 2>/dev/null || echo "")
+            if [ -n "$FAIL_DIR" ] && /bin/mv "/Applications/$APP_NAME" "$FAIL_DIR/$APP_NAME" 2>/dev/null; then
+                if /bin/mv "$BACKUP_DIR/$APP_NAME" "/Applications/$APP_NAME" 2>/dev/null; then
+                    /bin/rm -rf "$FAIL_DIR" "$BACKUP_DIR"
+                    BACKUP_DIR=""
+                else
+                    /bin/mv "$FAIL_DIR/$APP_NAME" "/Applications/$APP_NAME" 2>/dev/null || true
+                    /bin/rm -rf "$FAIL_DIR"
+                    echo "WARNING: rollback failed; original backup preserved at $BACKUP_DIR/$APP_NAME" >&2
+                fi
+            else
+                echo "WARNING: rollback failed; original backup preserved at $BACKUP_DIR/$APP_NAME" >&2
+            fi
+        elif [ ! -e "/Applications/$APP_NAME" ]; then
+            if /bin/mv "$BACKUP_DIR/$APP_NAME" "/Applications/$APP_NAME" 2>/dev/null; then
+                /bin/rm -rf "$BACKUP_DIR"
+                BACKUP_DIR=""
+            else
+                echo "WARNING: restore failed; original backup preserved at $BACKUP_DIR/$APP_NAME" >&2
+            fi
+        else
+            echo "WARNING: /Applications/$APP_NAME unexpected state; original backup preserved at $BACKUP_DIR/$APP_NAME" >&2
+        fi
+    elif [ "$INSTALL_COMMITTED" -eq 1 ] && [ -n "${BACKUP_DIR:-}" ] && [ -d "$BACKUP_DIR" ]; then
+        /bin/rm -rf "$BACKUP_DIR"
+        BACKUP_DIR=""
+    fi
     [ -n "${STAGE_DIR:-}" ] && [ -d "$STAGE_DIR" ] && /bin/rm -rf "$STAGE_DIR"
-    [ -n "${BACKUP_DIR:-}" ] && [ -d "$BACKUP_DIR" ] && /bin/rm -rf "$BACKUP_DIR"
 }
 trap cleanup_stage EXIT INT TERM
-/bin/chmod 755 "$STAGE_DIR"
+/bin/chmod 700 "$STAGE_DIR"
 /usr/sbin/chown root:wheel "$STAGE_DIR"
 /usr/bin/ditto "$HERE/$APP_NAME" "$STAGE_DIR/$APP_NAME"
-# Normalize ownership/permissions/ACLs so no non-root user can tamper with the LoginWindow app.
-/usr/sbin/chown -R root:wheel "$STAGE_DIR/$APP_NAME"
-/bin/chmod -RN "$STAGE_DIR/$APP_NAME" 2>/dev/null || true
+# Reject any symlink inside the staged app bundle before chown/chmod/codesign.
+if [ -n "$(/usr/bin/find "$STAGE_DIR/$APP_NAME" -type l -print -quit)" ]; then
+    echo "Refusing app bundle containing symlinks: $STAGE_DIR/$APP_NAME" >&2
+    exit 1
+fi
+# Normalize ownership/permissions/ACLs strictly (no silent fallback) so no non-root user
+# can tamper with the LoginWindow app.
+/usr/sbin/chown -Rh root:wheel "$STAGE_DIR/$APP_NAME"
+/bin/chmod -RN "$STAGE_DIR/$APP_NAME"
+if /bin/ls -leR "$STAGE_DIR/$APP_NAME" | /usr/bin/grep -qE '^ [0-9]+:'; then
+    echo "ACL entries remained on $STAGE_DIR/$APP_NAME after chmod -RN" >&2
+    exit 1
+fi
 /bin/chmod -R go-w "$STAGE_DIR/$APP_NAME"
 /bin/chmod 755 "$STAGE_DIR/$APP_NAME" \
     "$STAGE_DIR/$APP_NAME/Contents" \
     "$STAGE_DIR/$APP_NAME/Contents/MacOS" \
     "$STAGE_DIR/$APP_NAME/Contents/MacOS/ShengTabletUI"
-/usr/bin/codesign --verify --strict "$STAGE_DIR/$APP_NAME"
+if [ -n "$(/usr/bin/find "$STAGE_DIR/$APP_NAME" -perm +022 -print -quit)" ]; then
+    echo "Group/other-writable files remained in $STAGE_DIR/$APP_NAME" >&2
+    exit 1
+fi
+/usr/bin/codesign --verify --strict --deep "$STAGE_DIR/$APP_NAME"
 if [ -L "/Applications/$APP_NAME" ]; then
     echo "Refusing to replace symlink at /Applications/$APP_NAME" >&2
     exit 1
@@ -91,17 +136,11 @@ pkill_if_running ShengTabletUI 1
 if [ -d "/Applications/$APP_NAME" ]; then
     BACKUP_DIR=$(/usr/bin/mktemp -d "/Applications/.${APP_NAME}.backup.XXXXXX")
     /bin/chmod 700 "$BACKUP_DIR"
+    /usr/sbin/chown root:wheel "$BACKUP_DIR"
     /bin/mv "/Applications/$APP_NAME" "$BACKUP_DIR/$APP_NAME"
 fi
 if ! /bin/mv "$STAGE_DIR/$APP_NAME" "/Applications/$APP_NAME"; then
-    if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR/$APP_NAME" ]; then
-        /bin/mv "$BACKUP_DIR/$APP_NAME" "/Applications/$APP_NAME" || true
-    fi
     exit 1
-fi
-if [ -n "$BACKUP_DIR" ]; then
-    /bin/rm -rf "$BACKUP_DIR"
-    BACKUP_DIR=""
 fi
 /bin/rm -rf "$STAGE_DIR"
 STAGE_DIR=""
@@ -199,6 +238,11 @@ for u in $UID_LIST; do
     fi
 done
 /bin/rm -f /tmp/sheng-tablet-ui.log /tmp/sheng-tablet-ui.err
+INSTALL_COMMITTED=1
+if [ -n "${BACKUP_DIR:-}" ] && [ -d "$BACKUP_DIR" ]; then
+    /bin/rm -rf "$BACKUP_DIR"
+    BACKUP_DIR=""
+fi
 
 cat <<EOF
 

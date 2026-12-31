@@ -169,7 +169,8 @@ if pagesize not in ('4096', '16384'):
 
 
 def sign(target, ident, ent=None):
-    args = ['codesign', '--force', '--sign', '-', '--pagesize', pagesize, '--identifier', ident]
+    args = ['codesign', '--force', '--sign', '-', '--options', 'runtime',
+            '--pagesize', pagesize, '--identifier', ident]
     if ent is not None:
         args += ['--entitlements', ent]
     run(*args, target)

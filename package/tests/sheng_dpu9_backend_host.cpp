@@ -2124,6 +2124,62 @@ int main() {
         };
         assert(ops->start(ops->context, 3048u, 2032u, 144u));
         assert(coldFrcCalls == 2u && !gDpu9.refreshFault);
+        // Verify cold-reset FRC replay through the real wake path: blank(true) -> cold reset ->
+        // blank(false) (and retry on first present if blank(false) failed), WITHOUT calling ops->start().
+        assert(ops->start(ops->context, 3048u, 2032u, 144u));
+        assert(ops->blank(ops->context, true));
+        coldPending = true;
+        coldFrcCalls = 0u;
+        gHostFrcPostHook = [](uint32_t hz) -> int {
+            assert(hz == 144u);
+            ++coldFrcCalls;
+            return (coldFrcCalls == 1u) ? -3 : 0; // fail once on blank(false), succeed on first present
+        };
+        assert(ops->blank(ops->context, false));
+        assert(coldFrcCalls == 1u && gDpu9.refreshFault && gDpu9.coldResetReplayPending);
+        assert(ops->present(ops->context, nullptr, 0u, false, &hint));
+        assert(coldFrcCalls == 2u && !gDpu9.refreshFault && !gDpu9.coldResetReplayPending);
+
+        // Verify a non-cold-reset start() does NOT silently clear an unresolved refreshFault.
+        gDpu9.refreshFault = true;
+        coldPending = false;
+        assert(ops->start(ops->context, 3048u, 2032u, 144u));
+        assert(gDpu9.refreshFault);
+        gDpu9.refreshFault = false;
+
+        // Verify PCC staged while CTL_FLUSH is busy gets flushed automatically on pollLatched().
+        mock.autoRefresh = false;
+        mock.mdp[kCtlFlushOff] = (1u << 17);
+        gDpu9.pendingFlushMask = (1u << 17);
+        gDpu9.pendingLatchAcks = 1u;
+        sm8550_dpu9::Matrix warmPoll = sm8550_dpu9::kUnityMatrix;
+        warmPoll.q[8] = (sm8550_dpu9::kQ32One * 75) / 100;
+        const uint32_t pccBeforePoll = native_dpu9_color_diag[5];
+        assert(sheng_dpu9_set_matrix(0u, &warmPoll) == 0);
+        assert(gPccPending && native_dpu9_color_diag[5] == pccBeforePoll);
+        mock.mdp[kCtlFlushOff] = 0u;
+        uint64_t pollConfirm = 0u;
+        assert(ops->pollLatched(ops->context, &pollConfirm));
+        assert(!gPccPending && native_dpu9_color_diag[5] == pccBeforePoll + 1u);
+        assert(sheng_dpu9_set_matrix(0u, nullptr) == 0);
+
+        // Verify pre-validation in dpu9SwitchRefreshLocked leaves DSI link 0 untouched when link 1 mismatches.
+        mock.autoRefresh = true;
+        const uint32_t dsi0TotalBefore = mock.dsi[0][kDsiTotal];
+        const uint32_t savedDsi1Total = mock.dsi[1][kDsiTotal];
+        mock.dsi[1][kDsiTotal] = 0x12345678u;
+        assert(!ops->setRefreshRate(ops->context, 90u));
+        assert(mock.dsi[0][kDsiTotal] == dsi0TotalBefore);
+        mock.dsi[1][kDsiTotal] = savedDsi1Total;
+
+        // Verify tryCommitPendingPccImmediate safely handles gDpu9HwLock == nullptr (e.g. dpu9=0).
+        IOLock *savedHwLock = gDpu9HwLock;
+        __atomic_store_n(&gDpu9HwLock, static_cast<IOLock *>(nullptr), __ATOMIC_RELEASE);
+        assert(sheng_dpu9_set_matrix(0u, &warmPoll) == 0);
+        assert(gPccPending);
+        __atomic_store_n(&gDpu9HwLock, savedHwLock, __ATOMIC_RELEASE);
+        assert(sheng_dpu9_set_matrix(0u, nullptr) == 0);
+
         gHostConsumeColdResetHook = nullptr;
         gHostFrcPostHook = nullptr;
         mock.autoRefresh = false;

@@ -8,6 +8,7 @@
 
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
@@ -21,6 +22,7 @@
 
 extern "C" {
 void *get_bsdtask_info(task_t);
+int proc_csflags(proc_t, uint64_t *);
 vnode_t proc_getexecutablevnode(proc_t);
 vfs_context_t vfs_context_kernel(void);
 }
@@ -85,6 +87,23 @@ const uint8_t kVKBDCtrlDescriptor[] VKBD_CONST = {
 
 class ShengVkbdDevice;
 static ShengVkbdDevice *gVkbdKeyboard = nullptr;
+static IOSimpleLock *gVkbdLock = nullptr;
+
+static IOSimpleLock *ensureVkbdLock() {
+    IOSimpleLock *lock = __atomic_load_n(&gVkbdLock, __ATOMIC_ACQUIRE);
+    if (lock) return lock;
+    IOSimpleLock *created = IOSimpleLockAlloc();
+    if (!created) return nullptr;
+    IOSimpleLock *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&gVkbdLock, &expected, created, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        IOSimpleLockFree(created);
+        return expected;
+    }
+    return created;
+}
+
+static ShengVkbdDevice *acquireVkbdKeyboard();
 
 class ShengVkbdDevice : public IOHIDDevice {
     OSDeclareDefaultStructors(ShengVkbdDevice)
@@ -101,6 +120,8 @@ class ShengVkbdDevice : public IOHIDDevice {
     uint8_t curKeys[6] = {0};
     bool consumerDown = false;
     uint16_t consumerUsage = 0;
+    uint8_t keyReleaseRetries = 0;
+    uint8_t consumerReleaseRetries = 0;
 
     struct FeaturePacket {
         uint8_t bytes[kVKBDMaxFeatureBytes];
@@ -145,15 +166,30 @@ class ShengVkbdDevice : public IOHIDDevice {
     }
 
     IOReturn releaseAllKeys() {
-        curMods = 0;
-        memset(curKeys, 0, sizeof(curKeys));
+        static const uint8_t kZeroKeys[6] = {0};
         if (watchdogTimer) watchdogTimer->cancelTimeout();
-        IOReturn kr = emitKey(0, curKeys);
+        IOReturn kr = emitKey(0, kZeroKeys);
+        if (kr == kIOReturnSuccess) {
+            curMods = 0;
+            memset(curKeys, 0, sizeof(curKeys));
+            keyReleaseRetries = 0;
+        } else if (watchdogTimer && !stopping && keyReleaseRetries < 5) {
+            ++keyReleaseRetries;
+            watchdogTimer->setTimeoutMS(100);
+        }
         if (consumerDown) {
-            consumerDown = false;
-            consumerUsage = 0;
             const IOReturn ckr = emitConsumer(0);
-            if (kr == kIOReturnSuccess) kr = ckr;
+            if (ckr == kIOReturnSuccess) {
+                consumerDown = false;
+                consumerUsage = 0;
+                consumerReleaseRetries = 0;
+            } else {
+                if (consumerReleaseTimer && !stopping && consumerReleaseRetries < 5) {
+                    ++consumerReleaseRetries;
+                    consumerReleaseTimer->setTimeoutMS(50);
+                }
+                if (kr == kIOReturnSuccess) kr = ckr;
+            }
         }
         return kr;
     }
@@ -174,9 +210,14 @@ class ShengVkbdDevice : public IOHIDDevice {
         self->gate->runAction([](OSObject *o, void *, void *, void *, void *) -> IOReturn {
             ShengVkbdDevice *s = OSDynamicCast(ShengVkbdDevice, o);
             if (s && !s->stopping && s->consumerDown) {
-                s->consumerDown = false;
-                s->consumerUsage = 0;
-                s->emitConsumer(0);
+                if (s->emitConsumer(0) == kIOReturnSuccess) {
+                    s->consumerDown = false;
+                    s->consumerUsage = 0;
+                    s->consumerReleaseRetries = 0;
+                } else if (s->consumerReleaseTimer && s->consumerReleaseRetries < 5) {
+                    ++s->consumerReleaseRetries;
+                    s->consumerReleaseTimer->setTimeoutMS(50);
+                }
             }
             return kIOReturnSuccess;
         });
@@ -221,6 +262,7 @@ class ShengVkbdDevice : public IOHIDDevice {
             if (kr != kIOReturnSuccess) return kr;
             curMods = nextMods;
             memcpy(curKeys, nextKeys, sizeof(curKeys));
+            keyReleaseRetries = 0;
             bool anyDown = (curMods != 0);
             for (int i = 0; i < 6; ++i) anyDown = anyDown || (curKeys[i] != 0);
             if (watchdogTimer) {
@@ -242,6 +284,7 @@ class ShengVkbdDevice : public IOHIDDevice {
             if (kr != kIOReturnSuccess) return kr;
             consumerUsage = usage;
             consumerDown = true;
+            consumerReleaseRetries = 0;
             if (consumerReleaseTimer) {
                 consumerReleaseTimer->cancelTimeout();
                 consumerReleaseTimer->setTimeoutMS(20);
@@ -319,12 +362,15 @@ public:
         OSSafeReleaseNULL(ent);
         if (!entitled) return false;
 
-        // Require intact code signature (CS_VALID) and reject debugged/injected processes (CS_DEBUGGED).
+        // Require intact hardened-runtime code signature (CS_VALID | CS_RUNTIME) and
+        // reject debugged/injected processes (CS_DEBUGGED).
         static constexpr uint64_t kCsValid = 0x00000001ull;
+        static constexpr uint64_t kCsRuntime = 0x00010000ull;
         static constexpr uint64_t kCsDebugged = 0x10000000ull;
         uint64_t csflags = 0;
         if (proc_csflags(p, &csflags) != 0 ||
-            (csflags & kCsValid) == 0 || (csflags & kCsDebugged) != 0) {
+            (csflags & kCsValid) == 0 || (csflags & kCsRuntime) == 0 ||
+            (csflags & kCsDebugged) != 0) {
             return false;
         }
 
@@ -421,11 +467,17 @@ public:
         if (report->readBytes(0, p.bytes, n) != n) return kIOReturnNoSpace;
         p.length = static_cast<uint32_t>(n);
 
-        ShengVkbdDevice *target = gVkbdKeyboard;
-        if (!target || target->stopping || !target->gate) return kIOReturnOffline;
+        ShengVkbdDevice *target = acquireVkbdKeyboard();
+        if (!target) return kIOReturnOffline;
+        if (target->stopping || !target->gate) {
+            target->release();
+            return kIOReturnOffline;
+        }
         sheng_vkbd_stats[1] = sheng_vkbd_stats[1] + 1;
         // Runs applyFeatureOnGate on the keyboard instance's gate and curMods/curKeys state.
-        return target->gate->runAction(&ShengVkbdDevice::applyFeatureAction, &p);
+        const IOReturn kr = target->gate->runAction(&ShengVkbdDevice::applyFeatureAction, &p);
+        target->release();
+        return kr;
     }
 
     bool start(IOService *provider) override {
@@ -457,13 +509,28 @@ public:
         }
 
         if (!IOHIDDevice::start(provider)) return false;
-        if (kind == kKindKeyboard) gVkbdKeyboard = this;
+        if (kind == kKindKeyboard) {
+            IOSimpleLock *lock = ensureVkbdLock();
+            if (!lock) {
+                IOHIDDevice::stop(provider);
+                return false;
+            }
+            IOSimpleLockLock(lock);
+            gVkbdKeyboard = this;
+            IOSimpleLockUnlock(lock);
+        }
         sheng_vkbd_stats[0] = sheng_vkbd_stats[0] + 1;
         return true;
     }
 
     void stop(IOService *provider) override {
-        if (gVkbdKeyboard == this) gVkbdKeyboard = nullptr;
+        if (IOSimpleLock *lock = ensureVkbdLock()) {
+            IOSimpleLockLock(lock);
+            if (gVkbdKeyboard == this) gVkbdKeyboard = nullptr;
+            IOSimpleLockUnlock(lock);
+        } else if (gVkbdKeyboard == this) {
+            gVkbdKeyboard = nullptr;
+        }
         if (gateAdded && gate) {
             gate->runAction(&ShengVkbdDevice::stopOnGate);
             if (watchdogTimer) watchdogTimer->cancelTimeout();
@@ -489,6 +556,16 @@ public:
 };
 
 OSDefineMetaClassAndStructors(ShengVkbdDevice, IOHIDDevice)
+
+static ShengVkbdDevice *acquireVkbdKeyboard() {
+    IOSimpleLock *lock = ensureVkbdLock();
+    if (!lock) return nullptr;
+    IOSimpleLockLock(lock);
+    ShengVkbdDevice *kbd = gVkbdKeyboard;
+    if (kbd) kbd->retain();
+    IOSimpleLockUnlock(lock);
+    return kbd;
+}
 
 extern "C" IOService *sheng_vkbd_allocate(void) { return new ShengVkbdDevice; }
 
