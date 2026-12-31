@@ -8,6 +8,7 @@
 import AppKit
 import Combine
 import CoreGraphics
+import Darwin
 import Foundation
 import QuartzCore
 import SwiftUI
@@ -1242,10 +1243,18 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
     }
 
+    private var isSecureInputOrLoginWindow: Bool {
+        inputSources.isSecureEventInputEnabled || geteuid() < 500
+    }
+
     func start() {
         quickType.onCandidatesUpdated = { [weak self] cands in
             guard let self else { return }
-            self.topBarView.quickTypeCandidates = (self.isVisible && !self.inputSources.isChineseActive) ? cands : []
+            let allowQT = self.isVisible &&
+                          !self.inputSources.isChineseActive &&
+                          !self.isSecureInputOrLoginWindow &&
+                          self.keyView.inputContextKind != .password
+            self.topBarView.quickTypeCandidates = allowQT ? cands : []
         }
         focusMonitor?.onFocusedElementChanged = { [weak self] ctxKind in
             guard let self else { return }
@@ -1480,7 +1489,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
         // Context-Aware Layout & Top Bar Sync (fixes Safari showing Terminal shortcuts!)
         let rawCtx = perfContext?.inputContextKind ?? focusMonitor?.lastInputContextKind ?? .normal
-        let ctxKind: OPDInputContextKind = inputSources.isSecureEventInputEnabled ? .password : rawCtx
+        let ctxKind: OPDInputContextKind = isSecureInputOrLoginWindow ? .password : rawCtx
         applyContextKind(ctxKind)
         setCandidateGridExpanded(false)
 
@@ -1504,10 +1513,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
 
         // Populate QuickType predictions asynchronously (strictly English normal/search/messaging only)
-        if quickTypeEnabled && !inputSources.isChineseActive &&
+        if quickTypeEnabled && !inputSources.isChineseActive && !isSecureInputOrLoginWindow &&
            (ctxKind == .normal || ctxKind == .messaging || ctxKind == .search) {
             focusMonitor?.readTextBeforeCursorAsync { [weak self] text in
-                guard let self, self.isVisible, !text.isEmpty else { return }
+                guard let self, self.isVisible, !text.isEmpty,
+                      !self.isSecureInputOrLoginWindow, self.keyView.inputContextKind != .password else { return }
                 self.quickType.updateContext(
                     text,
                     isPassword: false,
@@ -1623,12 +1633,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         calloutPanel.orderOut(nil)
         keyboardViewDidHideVariants()
         keyView.resetAllInputState(sendClear: true)
+        keyView.clearTypedContext()
         quickType.clear()
         setCandidateGridExpanded(false)
         imeIPC?.send(.clearComposition)
         handleCandidateSnapshot(.empty)
         topBarView.quickTypeCandidates = []
-        if !inputSources.isSecureEventInputEnabled {
+        if !isSecureInputOrLoginWindow {
             applyContextKind(.normal)
         }
 
@@ -1905,6 +1916,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func keyboardViewDidUpdateTypedContext(_ text: String) {
+        if isSecureInputOrLoginWindow {
+            keyView.clearTypedContext()
+            quickType.clear()
+            topBarView.quickTypeCandidates = []
+            if keyView.inputContextKind != .password {
+                applyContextKind(.password)
+            }
+            return
+        }
         guard quickTypeEnabled else { return }
         let ctx = keyView.inputContextKind
         quickType.updateContext(
@@ -1919,7 +1939,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     // MARK: - Context Sync & OPDInputMethod IPC
 
     private func applyContextKind(_ kind: OPDInputContextKind) {
-        let effectiveKind: OPDInputContextKind = inputSources.isSecureEventInputEnabled ? .password : kind
+        let effectiveKind: OPDInputContextKind = isSecureInputOrLoginWindow ? .password : kind
         keyView.inputContextKind = effectiveKind
         topBarView.contextKind = effectiveKind
         if effectiveKind == .password || effectiveKind == .terminal || effectiveKind == .url {
@@ -1928,6 +1948,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             keyView.clearOneShotModifiers()
         }
         if effectiveKind == .password {
+            keyView.clearTypedContext()
             imeIPC?.send(.clearComposition)
             handleCandidateSnapshot(.empty)
             if inputSources.isChineseActive, !inputSources.isSecureEventInputEnabled,
@@ -1947,7 +1968,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     private func handleCandidateSnapshot(_ snap: OPDCandidateSnapshot) {
-        let suppressed = (keyView.inputContextKind == .password) || inputSources.isSecureEventInputEnabled
+        let suppressed = (keyView.inputContextKind == .password) || isSecureInputOrLoginWindow
         let effective = suppressed ? .empty : snap
         // Update ONLY topBarView (and candidateGridView only when expanded) — 0 keyplane bitmap rebuilds!
         topBarView.candidateState = effective

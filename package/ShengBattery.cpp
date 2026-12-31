@@ -598,12 +598,12 @@ class ShengBattery : public IOPMPowerSource {
 
         ShengCtOutput out = {};
         sheng_ct_step(&chargeThermal, &in, &out);
-        const bool haveValidTemps = externalConnected && (in.battery_mc != SHENG_CT_TEMP_NONE || in.board_valid != 0u);
-        const bool mustPush = out.write_due || ((forcePush || ctWakeForcePushPending) && haveValidTemps);
+        const bool haveValidOutput = externalConnected && (out.virtual_mc != SHENG_CT_TEMP_NONE);
+        const bool mustPush = out.write_due || ((forcePush || ctWakeForcePushPending) && haveValidOutput);
         if (mustPush) {
             sheng_battmgr_set_thermal_level(&bm, (int)out.thermal_level);
             sheng_battmgr_set_fcc_ua(&bm, out.fcc_ua);
-            if (haveValidTemps) ctWakeForcePushPending = false;
+            if (haveValidOutput) ctWakeForcePushPending = false;
             const uint32_t fccMa = out.fcc_ua / 1000u;
             if (out.profile != lastCtProfile || out.thermal_level != lastCtLevel || fccMa != lastCtFccMa) {
                 lastCtProfile = out.profile;
