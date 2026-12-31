@@ -2161,7 +2161,9 @@ int main() {
         uint64_t pollConfirm = 0u;
         assert(ops->pollLatched(ops->context, &pollConfirm));
         assert(!gPccPending && native_dpu9_color_diag[5] == pccBeforePoll + 1u);
+        mock.mdp[kCtlFlushOff] = 0u;
         assert(sheng_dpu9_set_matrix(0u, nullptr) == 0);
+        assert(!gPccPending);
 
         // Verify pre-validation in dpu9SwitchRefreshLocked leaves DSI link 0 untouched when link 1 mismatches.
         mock.autoRefresh = true;
@@ -2173,12 +2175,16 @@ int main() {
         mock.dsi[1][kDsiTotal] = savedDsi1Total;
 
         // Verify tryCommitPendingPccImmediate safely handles gDpu9HwLock == nullptr (e.g. dpu9=0).
+        mock.autoRefresh = false;
+        mock.mdp[kCtlFlushOff] = 0u;
+        assert(!gPccPending);
         IOLock *savedHwLock = gDpu9HwLock;
         __atomic_store_n(&gDpu9HwLock, static_cast<IOLock *>(nullptr), __ATOMIC_RELEASE);
         assert(sheng_dpu9_set_matrix(0u, &warmPoll) == 0);
         assert(gPccPending);
         __atomic_store_n(&gDpu9HwLock, savedHwLock, __ATOMIC_RELEASE);
         assert(sheng_dpu9_set_matrix(0u, nullptr) == 0);
+        assert(!gPccPending);
 
         gHostConsumeColdResetHook = nullptr;
         gHostFrcPostHook = nullptr;

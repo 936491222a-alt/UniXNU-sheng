@@ -106,7 +106,7 @@ trap cleanup_stage EXIT INT TERM
 /usr/sbin/chown root:wheel "$STAGE_DIR"
 /usr/bin/ditto "$HERE/$APP_NAME" "$STAGE_DIR/$APP_NAME"
 # Reject any symlink inside the staged app bundle before chown/chmod/codesign.
-if [ -n "$(/usr/bin/find "$STAGE_DIR/$APP_NAME" -type l -print -quit)" ]; then
+if [ -n "$(/usr/bin/find "$STAGE_DIR/$APP_NAME" -type l -print | /usr/bin/head -n 1)" ]; then
     echo "Refusing app bundle containing symlinks: $STAGE_DIR/$APP_NAME" >&2
     exit 1
 fi
@@ -123,7 +123,7 @@ fi
     "$STAGE_DIR/$APP_NAME/Contents" \
     "$STAGE_DIR/$APP_NAME/Contents/MacOS" \
     "$STAGE_DIR/$APP_NAME/Contents/MacOS/ShengTabletUI"
-if [ -n "$(/usr/bin/find "$STAGE_DIR/$APP_NAME" -perm +022 -print -quit)" ]; then
+if [ -n "$(/usr/bin/find "$STAGE_DIR/$APP_NAME" -perm +022 -print | /usr/bin/head -n 1)" ]; then
     echo "Group/other-writable files remained in $STAGE_DIR/$APP_NAME" >&2
     exit 1
 fi
