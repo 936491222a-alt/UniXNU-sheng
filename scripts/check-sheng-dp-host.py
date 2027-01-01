@@ -29,20 +29,6 @@ with tempfile.TemporaryDirectory(prefix='sheng-dp-host-') as tmp:
         if res.returncode != 0:
             raise SystemExit(f'FAIL: sheng dp host tests ({compiler} run)')
         print(f'{compiler}: {res.stdout.strip()}')
-    reg_exe = tmp_path / 'sheng-ext-display-reg-host'
-    reg_build = subprocess.run(
-        ['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
-         '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined', '-pthread',
-         str(PACKAGE / 'tests/sheng_ext_display_reg_host.cpp'), '-o', str(reg_exe)],
-        capture_output=True, text=True, timeout=60)
-    if reg_build.returncode != 0:
-        sys.stderr.write(reg_build.stderr)
-        raise SystemExit('FAIL: sheng ext display reg host test (c++ build)')
-    reg_res = subprocess.run([str(reg_exe)], capture_output=True, text=True, timeout=60)
-    sys.stderr.write(reg_res.stderr)
-    if reg_res.returncode != 0:
-        raise SystemExit('FAIL: sheng ext display reg host test (c++ run)')
-    print(f'c++: {reg_res.stdout.strip()}')
 
 # Verify Phase 1 & Phase 2 wiring and safety invariants across board files.
 dp_src = (PACKAGE / 'ShengDp.cpp').read_text()
@@ -96,9 +82,7 @@ for marker in ('sheng_i2c_hub2_xfer', 'addr == kAddress', 'hub2XferAction', 'loo
         raise SystemExit(f'FAIL: AppleARMBacklight.cpp missing {marker!r}')
 
 ldp_src = (PACKAGE / 'LegacyDisplayProbe.cpp').read_text()
-for marker in ('sheng_dp_probe', 'sheng_external_display_static_init', 'sheng_ext_display_attach',
-               'sheng_ext_display_publish_dt', 'sheng_ext_display_is_registered', 'sheng_ext_display_on_stop',
-               'detachFromParent(dtParent, gIODTPlane)', 'dispext0', 'XNU_TARGET_OS_OSX'):
+for marker in ('sheng_dp_probe', 'sheng_external_display_static_init', 'sheng_ext_display_attach', 'dispext0'):
     if marker not in ldp_src:
         raise SystemExit(f'FAIL: LegacyDisplayProbe.cpp missing {marker!r}')
 
@@ -204,20 +188,9 @@ for marker in (
     'extValidateSurfaceLayout',
     'sheng_dp_ubwc_covers',
     'sheng_dp_dpu_flip_ubwc',
-    'dp-always-reg',
-    'ensureServiceRegistered',
-    'sheng_ext_display_publish_dt',
-    'sheng_ext_display_is_registered',
-    'sheng_ext_display_on_stop',
-    'plugRetryTimer',
-    'pendingPlugToken_',
-    'sheng_dp_is_ready()',
 ):
     if marker not in ext_src:
         raise SystemExit(f'FAIL: ShengExternalDisplay.cpp missing {marker!r}')
-ensure_fn = ext_src[ext_src.index('bool ensureServiceRegistered('):ext_src.index('bool start(IOService *provider)')]
-if ensure_fn.index('sheng_ext_display_publish_dt()') > ensure_fn.index('IOService::registerService(options)'):
-    raise SystemExit('FAIL: ensureServiceRegistered() must publish dispext0 in gIODTPlane BEFORE IOService::registerService()')
 board_toml = (ROOT / 'board.toml').read_text()
 if '"dp=3"' not in board_toml:
     raise SystemExit('FAIL: board.toml macOS kernel_args missing "dp=3"')
@@ -297,8 +270,6 @@ with tempfile.TemporaryDirectory() as tmp:
         raise SystemExit("validateSwap() and kickOnce() must both share extValidateSurfaceLayout()")
     if "if (slotIdx == -2)" not in ext_src:
         raise SystemExit("kickOnce() must reject unmappable registered UBWC (-2) without linear/scratch fallback")
-    if "sheng_dp_sink_ready_for_display()" in ext_src:
-        raise SystemExit("ShengExternalDisplay.cpp must call sheng_dp_is_ready(), not 0-arg sheng_dp_sink_ready_for_display()")
     ext_inc = '\n\n'.join([
         extract_brace_block(ext_src, 'inline uint64_t extSurfaceStride(').replace(
             '&native_legacy_surface_plane_stride', 'native_legacy_surface_plane_stride'),

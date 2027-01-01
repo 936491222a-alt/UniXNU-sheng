@@ -45,6 +45,8 @@ IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 uint64_t native_legacy_surface_width(OSObject *);
 uint64_t native_legacy_surface_height(OSObject *);
 uint64_t native_legacy_surface_stride(OSObject *);
+uint64_t native_legacy_surface_plane_stride(OSObject *, uint32_t) __attribute__((weak_import));
+uint64_t native_legacy_surface_plane_offset(OSObject *, uint32_t) __attribute__((weak_import));
 uint64_t native_legacy_surface_allocation(OSObject *);
 uint32_t native_legacy_surface_format(OSObject *);
 uint32_t native_legacy_surface_planes(OSObject *);
@@ -76,6 +78,9 @@ bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total_bytes
                                    uint32_t *out_flag_pitch) __attribute__((weak_import));
 bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const IOMemoryDescriptor *comp_desc,
                                        bool cur_active) __attribute__((weak_import));
+bool native_dpu_ubwc_companion_matches_layout(uint64_t anchor, const void *comp, bool active,
+                                              uint32_t total, uint32_t offset, uint32_t pitch,
+                                              uint32_t flag) __attribute__((weak_import));
 
 typedef void (*ShengExtVblankCb)(uint64_t absTime, uint64_t contTime, void *ctx);
 void sheng_ext_vblank_register(ShengExtVblankCb cb, void *ctx) __attribute__((weak_import));
@@ -100,20 +105,67 @@ constexpr uint64_t kExtColorID       = 200;
 constexpr uint64_t kExtTimingBase    = 2000;
 
 // Dedicated SM8550 DPU SMMU slots 4..7 (slots 0..3 remain exclusively for internal DSI).
-// Each slot is 32 MiB (8192 x 4 KiB pages, matching ShengUfs NativeUfs.cpp kDpuSlotBytes).
+// Each slot is 64 MiB (16384 x 4 KiB pages, matching ShengUfs SmmuTakeover.h kDpuSmmuSlotPages),
+// fitting both linear 4K60 (33.18 MB) and 4K60 UBWC companions (33.87 MB) zero-copy.
 constexpr unsigned kExtSmmuSlotBase = 4;
 constexpr unsigned kExtDirectSlots  = 3;    // slots 4, 5, 6 for zero-copy compositor IOSurfaces
 constexpr unsigned kExtScratchSlot  = 7;    // slot 7 for solid-black / RGhA conversion scratch
 constexpr unsigned kExtMaxModes     = SHENG_DP_MAX_MODES;
-constexpr unsigned kExtMaxPages     = 8192; // 32 MiB in 4 KiB pages (fits 3840x2160x4 = 33.18 MB)
+constexpr unsigned kExtMaxPages     = 16384; // 64 MiB in 4 KiB pages (matches kDpuSmmuSlotPages)
 
 // [0]=conn [1]=w [2]=h [3]=hz [4]=timingId [5]=valOk [6]=valRej [7]=rejReason
 // [8]=flips [9]=retires [10]=vsync [11]=hotplugs
 static volatile uint32_t gExtStats[12];
 static uint8_t *volatile gExtHalfLut = nullptr;
 
+// Match NativeLegacyDisplay::nativeSurfaceStride. WindowServer can put
+// the pitch of a one-plane &BGA surface on plane 0. Validate and present
+// with the same pitch. A registered UBWC companion retains its own pitch.
+inline uint64_t extSurfaceStride(OSObject *surface, uint32_t fmt, uint32_t planes) {
+    if (fmt == 0x26424741u && planes == 1u && &native_legacy_surface_plane_stride) {
+        const uint64_t pitch = native_legacy_surface_plane_stride(surface, 0u);
+        if (pitch) return pitch;
+    }
+    return native_legacy_surface_stride(surface);
+}
+
+inline bool extSurfacePlaneOffsetValid(OSObject *surface, uint32_t fmt, uint32_t planes) {
+    if (fmt == 0x26424741u && planes == 1u) {
+        return &native_legacy_surface_plane_offset &&
+               native_legacy_surface_plane_offset(surface, 0u) == 0u;
+    }
+    return true;
+}
+
 inline bool extIsBgra(uint32_t fmt, uint32_t planes) {
     return (fmt == 0x42475241u && planes == 0u) || (fmt == 0x26424741u && planes <= 1u);
+}
+
+inline bool extIsHalf(uint32_t fmt, uint32_t planes) {
+    return (fmt == 0x52476841u && planes == 0u);
+}
+
+inline bool extValidateSurfaceLayout(OSObject *surface, uint32_t width, uint32_t height,
+                                     uint64_t *outStride = nullptr) {
+    if (!surface || !width || !height) return false;
+    IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
+    const uint32_t fmt = native_legacy_surface_format(surface);
+    const uint32_t planes = native_legacy_surface_planes(surface);
+    if (!(extIsBgra(fmt, planes) || extIsHalf(fmt, planes))) return false;
+    if (!extSurfacePlaneOffsetValid(surface, fmt, planes)) return false;
+    const uint64_t stride = extSurfaceStride(surface, fmt, planes);
+    const uint32_t bpp = extIsHalf(fmt, planes) ? 8u : 4u;
+    if (native_legacy_surface_width(surface) < width ||
+        native_legacy_surface_height(surface) < height ||
+        stride > 0xffffu || (stride & 3u) != 0u ||
+        !memory || !memory->metaCast("IOMemoryDescriptor") ||
+        !native_legacy_surface_bounds_bpp(width, height, bpp, stride,
+                                          native_legacy_surface_allocation(surface),
+                                          memory->getLength())) {
+        return false;
+    }
+    if (outStride) *outStride = stride;
+    return true;
 }
 
 // Solid background-only swap: bit 31 updated & disabled, no active layer bits, no unknown bits
@@ -122,10 +174,6 @@ inline int extBackgroundOnlyState(uint32_t updated, uint32_t disabled, uint32_t 
     const uint32_t known = 0x8000000fU;
     if (((updated | disabled) & ~known) || (updated & ~disabled)) return 0;
     return (updated & 0x80000000U) != 0U && (disabled & 0x80000000U) != 0U && background != 0U;
-}
-
-inline bool extIsHalf(uint32_t fmt, uint32_t planes) {
-    return (fmt == 0x52476841u && planes == 0u);
 }
 
 // Explicit PoC D-cache clean for non-coherent SM8550 DPU SMMU DMA (XNU's clean_dcache64 is a barrier
@@ -179,17 +227,19 @@ static bool extConvertHalfToBgra(void *dst, uint64_t dstLen, uint64_t dstStride,
     if (dstStride * (h - 1u) + static_cast<uint64_t>(w) * 4u > dstLen) return false;
     if (srcStride * (h - 1u) + static_cast<uint64_t>(w) * 8u > srcLen) return false;
     for (uint32_t y = 0; y < h; ++y) {
-        const uint64_t *in = reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(src) + srcStride * y);
-        uint32_t *out = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(dst) + dstStride * y);
+        const uint8_t *inRow = static_cast<const uint8_t *>(src) + srcStride * y;
+        uint8_t *outRow = static_cast<uint8_t *>(dst) + dstStride * y;
         for (uint32_t x = 0; x < w; ++x) {
-            const uint64_t p = in[x];
+            uint64_t p = 0;
+            memcpy(&p, inRow + static_cast<uint64_t>(x) * 8u, sizeof(p));
             const uint32_t r = static_cast<uint32_t>(p) & 0xffffu;
             const uint32_t g = static_cast<uint32_t>(p >> 16) & 0xffffu;
             const uint32_t b = static_cast<uint32_t>(p >> 32) & 0xffffu;
             const uint32_t rv = (r & 0x8000u) ? 0u : tbl[r];
             const uint32_t gv = (g & 0x8000u) ? 0u : tbl[g];
             const uint32_t bv = (b & 0x8000u) ? 0u : tbl[b];
-            out[x] = 0xff000000u | (rv << 16) | (gv << 8) | bv;
+            const uint32_t px = 0xff000000u | (rv << 16) | (gv << 8) | bv;
+            memcpy(outRow + static_cast<uint64_t>(x) * 4u, &px, sizeof(px));
         }
     }
     return true;
@@ -468,15 +518,26 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     }
 
     bool directSlotMatchesUbwc(const DirectSlot &s) const {
+        if (&native_dpu_ubwc_companion_matches_layout) {
+            return native_dpu_ubwc_companion_matches_layout(
+                s.anchorPhysical, s.compMemory, s.ubwc.active != 0u,
+                s.ubwc.total_bytes, s.ubwc.pixel_offset, s.ubwc.pixel_pitch, s.ubwc.flag_pitch);
+        }
         if (&native_dpu_ubwc_companion_matches &&
             !native_dpu_ubwc_companion_matches(s.anchorPhysical, s.compMemory, s.ubwc.active != 0u)) {
             return false;
         }
-        if (s.ubwc.active != 0u && &native_dpu_query_ubwc_surface) {
+        if (s.ubwc.active != 0u) {
+            if (!&native_dpu_query_ubwc_surface) return false;
             uint32_t uTotal = 0u, uOff = 0u, uPitch = 0u, uFlag = 0u;
             if (!native_dpu_query_ubwc_surface(s.anchorPhysical, &uTotal, &uOff, &uPitch, &uFlag) ||
                 uTotal != s.ubwc.total_bytes || uOff != s.ubwc.pixel_offset ||
                 uPitch != s.ubwc.pixel_pitch || uFlag != s.ubwc.flag_pitch) {
+                return false;
+            }
+        } else if (&native_dpu_ubwc_ready && native_dpu_ubwc_ready()) {
+            if (!&native_dpu_query_ubwc_surface ||
+                native_dpu_query_ubwc_surface(s.anchorPhysical, nullptr, nullptr, nullptr, nullptr)) {
                 return false;
             }
         }
@@ -531,27 +592,48 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 
         const IOByteCount memLen = memory->getLength();
         if (!memLen || memLen > static_cast<IOByteCount>(kExtMaxPages) * 4096u) return -1;
-        if (memory->prepare() != kIOReturnSuccess) return -1;
+        const bool ubwcReady = (&native_dpu_ubwc_ready && native_dpu_ubwc_ready());
+        if (memory->prepare() != kIOReturnSuccess) return ubwcReady ? -2 : -1;
 
         IOByteCount seg0Len = 0;
         const addr64_t anchorPa = memory->getPhysicalSegment(0, &seg0Len, kIOMemoryMapperNone);
         IOMemoryDescriptor *compMem = nullptr;
         ShengDpUbwc ubwc = {};
-        if (anchorPa && !(anchorPa & 0xfffu) &&
-            &native_dpu_ubwc_ready && native_dpu_ubwc_ready() &&
-            &native_dpu_retain_ubwc_companion) {
-            uint32_t uTotal = 0u, uOff = 0u, uPitch = 0u, uFlag = 0u;
-            if (native_dpu_retain_ubwc_companion(anchorPa, &compMem, &uTotal, &uOff, &uPitch, &uFlag)) {
-                IOMemoryDescriptor *checkMem = compMem ? compMem : memory;
-                if (sheng_dp_ubwc_covers(uTotal, uOff, uPitch, uFlag, activeWidth, activeHeight) &&
-                    checkMem->getLength() >= uTotal &&
-                    checkMem->getLength() <= static_cast<IOByteCount>(kExtMaxPages) * 4096u) {
-                    ubwc = {static_cast<uint8_t>(1u), uOff, uPitch, uFlag, uTotal};
-                } else if (compMem) {
-                    compMem->complete();
-                    compMem->release();
-                    compMem = nullptr;
+        if (ubwcReady) {
+            if (!anchorPa || (anchorPa & 0xfffu)) {
+                memory->complete();
+                return -2;
+            }
+            if (&native_dpu_retain_ubwc_companion) {
+                uint32_t uTotal = 0u, uOff = 0u, uPitch = 0u, uFlag = 0u;
+                if (native_dpu_retain_ubwc_companion(anchorPa, &compMem, &uTotal, &uOff, &uPitch, &uFlag)) {
+                    IOMemoryDescriptor *checkMem = compMem ? compMem : memory;
+                    if (sheng_dp_ubwc_covers(uTotal, uOff, uPitch, uFlag, activeWidth, activeHeight) &&
+                        checkMem->getLength() >= uTotal &&
+                        checkMem->getLength() <= static_cast<IOByteCount>(kExtMaxPages) * 4096u) {
+                        ubwc = {static_cast<uint8_t>(1u), uOff, uPitch, uFlag, uTotal};
+                    } else {
+                        // Registered UBWC companion cannot fit or cover the active mode:
+                        // never scan the compressed surface out as linear BGRA.
+                        if (compMem) {
+                            compMem->complete();
+                            compMem->release();
+                            compMem = nullptr;
+                        }
+                        memory->complete();
+                        return -2;
+                    }
+                } else if (!&native_dpu_query_ubwc_surface ||
+                           native_dpu_query_ubwc_surface(anchorPa, nullptr, nullptr, nullptr, nullptr)) {
+                    // Registered UBWC companion failed retain/prepare, or layout cannot be verified: forbid linear scanout.
+                    memory->complete();
+                    return -2;
                 }
+            } else if (!&native_dpu_query_ubwc_surface ||
+                       native_dpu_query_ubwc_surface(anchorPa, nullptr, nullptr, nullptr, nullptr)) {
+                // UBWC retain hook is absent and linear layout cannot be positively verified: forbid linear scanout.
+                memory->complete();
+                return -2;
             }
         }
 
@@ -568,7 +650,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 break;
             }
             for (IOByteCount at = 0; at < segLen && off + at < mapLen; at += 4096u) {
-                if (count >= kExtMaxPages) { ok = false; break; }
+                if (count >= kExtMaxPages || at >= (1ULL << 36) - pa) { ok = false; break; }
                 pageList[count++] = pa + at;
             }
             off += segLen;
@@ -580,7 +662,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 compMem->release();
             }
             memory->complete();
-            return -1;
+            return ubwc.active ? -2 : -1;
         }
         surface->retain();
         memory->retain();
@@ -987,12 +1069,21 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 
         const uint32_t fmt = native_legacy_surface_format(surface);
         const uint32_t planes = native_legacy_surface_planes(surface);
-        const uint64_t srcStride = native_legacy_surface_stride(surface);
+        uint64_t srcStride = 0;
+        if (!extValidateSurfaceLayout(surface, activeWidth, activeHeight, &srcStride)) {
+            finishTransfer(request);
+            return;
+        }
         const uint64_t allocBytes = native_legacy_surface_allocation(surface);
         const bool isHalf = extIsHalf(fmt, planes);
 
         if (extIsBgra(fmt, planes)) {
             const int slotIdx = mapDirectSlot(surface, memory);
+            if (slotIdx == -2) {
+                // Registered UBWC surface could not be mapped; forbid linear CPU scratch fallback.
+                finishTransfer(request);
+                return;
+            }
             if (slotIdx >= 0) {
                 const DirectSlot &ds = directSlots[slotIdx];
                 const ShengDpUbwc *u = ds.ubwc.active ? &ds.ubwc : nullptr;
@@ -1013,14 +1104,20 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                     finishTransfer(request);
                     return;
                 }
-            } else if (&native_dpu_ubwc_ready && native_dpu_ubwc_ready() && &native_dpu_query_ubwc_surface &&
-                       memory->prepare() == kIOReturnSuccess) {
-                IOByteCount seg0Len = 0;
-                const addr64_t anchorPa = memory->getPhysicalSegment(0, &seg0Len, kIOMemoryMapperNone);
-                memory->complete();
-                if (anchorPa && !(anchorPa & 0xfffu) &&
-                    native_dpu_query_ubwc_surface(anchorPa, nullptr, nullptr, nullptr, nullptr)) {
-                    // Never fall back to linear CPU scratch copy for a compressed UBWC surface.
+            } else if (&native_dpu_ubwc_ready && native_dpu_ubwc_ready()) {
+                // UBWC is active: forbid CPU scratch fallback unless we positively prove this
+                // surface has no registered UBWC companion.
+                bool confirmedLinear = false;
+                if (&native_dpu_query_ubwc_surface && memory->prepare() == kIOReturnSuccess) {
+                    IOByteCount seg0Len = 0;
+                    const addr64_t anchorPa = memory->getPhysicalSegment(0, &seg0Len, kIOMemoryMapperNone);
+                    memory->complete();
+                    if (anchorPa && !(anchorPa & 0xfffu) &&
+                        !native_dpu_query_ubwc_surface(anchorPa, nullptr, nullptr, nullptr, nullptr)) {
+                        confirmedLinear = true;
+                    }
+                }
+                if (!confirmedLinear) {
                     finishTransfer(request);
                     return;
                 }
@@ -1501,18 +1598,7 @@ public:
                 if (width && height && rectsOk && optsOk &&
                     word(kRequestDims) == width && word(kRequestDims + 4) == height) {
                     reason = 4;
-                    IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
-                    const uint32_t fmt = native_legacy_surface_format(surface);
-                    const uint32_t planes = native_legacy_surface_planes(surface);
-                    const uint64_t stride = native_legacy_surface_stride(surface);
-                    const uint32_t bpp = extIsHalf(fmt, planes) ? 8u : 4u;
-                    if (native_legacy_surface_width(surface) >= width &&
-                        native_legacy_surface_height(surface) >= height &&
-                        (extIsBgra(fmt, planes) || extIsHalf(fmt, planes)) &&
-                        memory && memory->metaCast("IOMemoryDescriptor") &&
-                        native_legacy_surface_bounds_bpp(width, height, bpp, stride,
-                                                         native_legacy_surface_allocation(surface),
-                                                         memory->getLength())) {
+                    if (extValidateSurfaceLayout(surface, width, height)) {
                         reason = 0;
                         accepted = true;
                     }
