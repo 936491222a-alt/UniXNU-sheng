@@ -91,14 +91,10 @@ struct StandbyState {
     void *volatile vblankCtx;
 
     // External DP INTF_0 VSync (bit 25) & Underrun (bit 24) on the shared MDSS GIC SPI 83
-    static constexpr uint32_t kExtIrqClosed = 1u << 31;
-    static constexpr uint32_t kExtIrqInFlightMask = 0x7fffffffu;
     volatile uint32_t extVblankWanted;
     volatile uint32_t extVblankCount;
     volatile uint32_t extUnderrunCount;
     volatile uint64_t lastExtVblankAbs;
-    volatile uint32_t extVblankGate;
-    volatile uint32_t extVblankRegBusy;
     void (*volatile extVblankCb)(uint64_t, uint64_t, void *);
     void *volatile extVblankCtx;
     sheng_disp_standby_audit audit;
@@ -717,22 +713,9 @@ void mdssVblankIrq(void *ctx) {
         const uint64_t tCont = mach_continuous_time();
         __atomic_store_n(&st->lastExtVblankAbs, tAbs, __ATOMIC_RELEASE);
         __atomic_fetch_add(&st->extVblankCount, 1u, __ATOMIC_RELAXED);
-        uint32_t cur = __atomic_load_n(&st->extVblankGate, __ATOMIC_ACQUIRE);
-        bool entered = false;
-        while ((cur & StandbyState::kExtIrqClosed) == 0u &&
-               (cur & StandbyState::kExtIrqInFlightMask) < StandbyState::kExtIrqInFlightMask) {
-            if (__atomic_compare_exchange_n(&st->extVblankGate, &cur, cur + 1u, true,
-                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                entered = true;
-                break;
-            }
-        }
-        if (entered) {
-            void (*ecb)(uint64_t, uint64_t, void *) = __atomic_load_n(&st->extVblankCb, __ATOMIC_ACQUIRE);
-            void *eCtx = __atomic_load_n(&st->extVblankCtx, __ATOMIC_ACQUIRE);
-            if (ecb) ecb(tAbs, tCont, eCtx);
-            __atomic_fetch_sub(&st->extVblankGate, 1u, __ATOMIC_RELEASE);
-        }
+        void (*ecb)(uint64_t, uint64_t, void *) = __atomic_load_n(&st->extVblankCb, __ATOMIC_ACQUIRE);
+        void *eCtx = __atomic_load_n(&st->extVblankCtx, __ATOMIC_ACQUIRE);
+        if (ecb) ecb(tAbs, tCont, eCtx);
         handled = true;
     }
     if ((mdpSt & SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN) != 0u) {
@@ -1443,62 +1426,11 @@ extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {
     return st ? __atomic_load_n(&st->lastVblankAbs, __ATOMIC_ACQUIRE) : 0ull;
 }
 
-static inline void extVblankRegLock(StandbyState *st) {
-    uint32_t expected = 0u;
-    while (!__atomic_compare_exchange_n(&st->extVblankRegBusy, &expected, 1u, true,
-                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        expected = 0u;
-        __asm__ volatile("yield" ::: "memory");
-    }
-}
-
-static inline void extVblankRegUnlock(StandbyState *st) {
-    __atomic_store_n(&st->extVblankRegBusy, 0u, __ATOMIC_RELEASE);
-}
-
-static void extVblankDisableAndDrainLocked(StandbyState *st) {
-    __atomic_store_n(&st->extVblankWanted, 0u, __ATOMIC_RELEASE);
-    if (!st->clocksGated && st->mdp.va && __atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) == 0u) {
-        const uint32_t bits = SHENG_DISP_MDP_IRQ_INTF0_VSYNC | SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN;
-        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN, rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN) & ~bits);
-        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, bits);
-    }
-    __atomic_fetch_or(&st->extVblankGate, StandbyState::kExtIrqClosed, __ATOMIC_ACQ_REL);
-    while ((__atomic_load_n(&st->extVblankGate, __ATOMIC_ACQUIRE) & StandbyState::kExtIrqInFlightMask) != 0u) {
-        __asm__ volatile("yield" ::: "memory");
-    }
-}
-
 extern "C" void sheng_ext_vblank_register(void (*cb)(uint64_t, uint64_t, void *), void *ctx) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st || !st->extIrqReady) return;
-    extVblankRegLock(st);
-    if (!cb) {
-        extVblankDisableAndDrainLocked(st);
-    } else {
-        __atomic_fetch_or(&st->extVblankGate, StandbyState::kExtIrqClosed, __ATOMIC_ACQ_REL);
-        while ((__atomic_load_n(&st->extVblankGate, __ATOMIC_ACQUIRE) & StandbyState::kExtIrqInFlightMask) != 0u) {
-            __asm__ volatile("yield" ::: "memory");
-        }
-    }
     __atomic_store_n(&st->extVblankCtx, ctx, __ATOMIC_RELEASE);
     __atomic_store_n(&st->extVblankCb, cb, __ATOMIC_RELEASE);
-    if (cb) {
-        __atomic_fetch_and(&st->extVblankGate, ~StandbyState::kExtIrqClosed, __ATOMIC_RELEASE);
-    }
-    extVblankRegUnlock(st);
-}
-
-extern "C" void sheng_ext_vblank_unregister(void *ownerCtx) {
-    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
-    if (!st || !st->extIrqReady || !ownerCtx) return;
-    extVblankRegLock(st);
-    if (__atomic_load_n(&st->extVblankCtx, __ATOMIC_ACQUIRE) == ownerCtx) {
-        extVblankDisableAndDrainLocked(st);
-        __atomic_store_n(&st->extVblankCb, static_cast<void (*)(uint64_t, uint64_t, void *)>(nullptr), __ATOMIC_RELEASE);
-        __atomic_store_n(&st->extVblankCtx, static_cast<void *>(nullptr), __ATOMIC_RELEASE);
-    }
-    extVblankRegUnlock(st);
 }
 
 extern "C" void sheng_ext_vblank_enable(bool on) {

@@ -18,24 +18,13 @@
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" void sheng_external_display_static_init(void) __asm__("__GLOBAL__sub_I_ShengExternalDisplay.cpp") __attribute__((weak_import));
 extern "C" IOService *sheng_external_display_allocate(void) __attribute__((weak_import));
-extern "C" bool sheng_ext_display_is_registered(IOService *disp) __attribute__((weak_import));
-extern "C" bool sheng_ext_display_hw_owned(IOService *disp) __attribute__((weak_import));
-#endif
 extern "C" void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
 extern "C" IOService *native_gop_presenter_create(void);
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter,*activeGOPNub;
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-static IOService *activeExternalDisplay, *activeExternalStartingDisplay, *activeExternalNub, *activeExternalParent, *activeExternalPinnedDisplay;
-static bool activeExternalDtAttached = false;
-static bool activeExternalAttachInProgress = false;
-static bool activeExternalStopRequested = false;
-static bool activeExternalHwPinned = false;
-static IOLock *volatile activeExternalDtLock = nullptr;
-#endif
+static IOService *activeExternalDisplay,*activeExternalNub;
 // GPU hand-off presenter (fb-gpu=1, phase 4): lives beside the display driver, which offers it frames instead of copying them.
 static IOService *gpuHandoffPresenter;
 extern "C" bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
@@ -523,9 +512,7 @@ void native_legacy_display_probe(void) {
     native_legacy_stage=1;void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if(!handle){native_legacy_display_checkpoint();return;}
     native_legacy_display_static_init();
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     {unsigned dpLvl=0;if(PE_parse_boot_argn("dp",&dpLvl,sizeof dpLvl) && dpLvl>=3u && &sheng_external_display_static_init)sheng_external_display_static_init();}
-#endif
     native_gop_presenter_static_init();native_legacy_meta_status=OSMetaClass::postModLoad(handle);
     if(native_legacy_meta_status){native_legacy_display_checkpoint();return;}
     PE_Video video={};native_legacy_stage=2;
@@ -580,131 +567,12 @@ extern "C" void sheng_dpu9_backend_probe(void) __attribute__((weak_import));
 extern "C" void sheng_dpu_probe(void);
 extern "C" void sheng_display_standby_probe(void) __attribute__((weak_import));
 extern "C" void sheng_dp_probe(void) __attribute__((weak_import));
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-extern "C" bool sheng_ext_display_publish_dt(void) {
-    IOLock *dtLock = __atomic_load_n(&activeExternalDtLock, __ATOMIC_ACQUIRE);
-    if (!dtLock) return false;
-    IOLockLock(dtLock);
-    bool attached = activeExternalDtAttached;
-    if (!attached && activeExternalNub) {
-        IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
-        if (dtParent) {
-            activeExternalNub->setName("dispext0", gIODTPlane);
-            attached = activeExternalNub->attachToParent(dtParent, gIODTPlane);
-            activeExternalDtAttached = attached;
-            OSSafeReleaseNULL(dtParent);
-        }
-    }
-    IOLockUnlock(dtLock);
-    return attached;
-}
-extern "C" bool sheng_ext_display_unpublish_dt(IOService *disp) {
-    IOLock *dtLock = __atomic_load_n(&activeExternalDtLock, __ATOMIC_ACQUIRE);
-    if (!dtLock || !disp) return false;
-    IOLockLock(dtLock);
-    const bool match = (activeExternalDisplay == disp || activeExternalStartingDisplay == disp);
-    const bool wasAttached = match && activeExternalDtAttached && activeExternalNub != nullptr;
-    IOService *nub = wasAttached ? activeExternalNub : nullptr;
-    if (nub) nub->retain();
-    if (wasAttached) activeExternalDtAttached = false;
-    IOLockUnlock(dtLock);
-    if (nub) {
-        IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
-        if (dtParent) {
-            nub->detachFromParent(dtParent, gIODTPlane);
-            OSSafeReleaseNULL(dtParent);
-        }
-        nub->release();
-    }
-    return true;
-}
-extern "C" void sheng_ext_display_on_stop(IOService *disp, bool hwPinned) {
-    IOLock *dtLock = __atomic_load_n(&activeExternalDtLock, __ATOMIC_ACQUIRE);
-    if (!dtLock || !disp) return;
-    IOService *oldDisp = nullptr;
-    IOService *oldNub = nullptr;
-    IOService *oldParent = nullptr;
-    bool dtWasAttached = false;
-    IOLockLock(dtLock);
-    if (activeExternalStartingDisplay == disp) {
-        activeExternalStopRequested = true;
-        activeExternalStartingDisplay = nullptr;
-        dtWasAttached = activeExternalDtAttached;
-        oldNub = activeExternalNub;
-        if (dtWasAttached && oldNub) oldNub->retain();
-        activeExternalDtAttached = false;
-        if (hwPinned) {
-            activeExternalHwPinned = true;
-            activeExternalPinnedDisplay = disp;
-        }
-    } else if (activeExternalDisplay == disp) {
-        oldDisp = activeExternalDisplay;
-        oldNub = activeExternalNub;
-        oldParent = activeExternalParent;
-        dtWasAttached = activeExternalDtAttached;
-        activeExternalDisplay = nullptr;
-        activeExternalNub = nullptr;
-        activeExternalParent = nullptr;
-        activeExternalDtAttached = false;
-        activeExternalHwPinned = hwPinned;
-        activeExternalPinnedDisplay = hwPinned ? disp : nullptr;
-    } else if (!hwPinned && activeExternalHwPinned && activeExternalPinnedDisplay == disp) {
-        activeExternalHwPinned = false;
-        activeExternalPinnedDisplay = nullptr;
-    }
-    IOLockUnlock(dtLock);
-    if (dtWasAttached && oldNub) {
-        IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
-        if (dtParent) {
-            oldNub->detachFromParent(dtParent, gIODTPlane);
-            OSSafeReleaseNULL(dtParent);
-        }
-    }
-    if (oldDisp) {
-        if (oldNub) {
-            oldDisp->detach(oldNub);
-            oldNub->stop(oldParent);
-            if (oldParent) oldNub->detach(oldParent);
-        }
-        OSSafeReleaseNULL(oldDisp);
-        OSSafeReleaseNULL(oldNub);
-    } else if (dtWasAttached && oldNub) {
-        oldNub->release();
-    }
-}
 extern "C" int sheng_ext_display_attach(void) {
+    if (activeExternalDisplay) return 0;
     if (!&sheng_external_display_allocate) return -1;
-    IOLock *dtLock = __atomic_load_n(&activeExternalDtLock, __ATOMIC_ACQUIRE);
-    if (!dtLock) {
-        IOLock *cand = IOLockAlloc();
-        if (!cand) return -7;
-        IOLock *expected = nullptr;
-        if (!__atomic_compare_exchange_n(&activeExternalDtLock, &expected, cand, false,
-                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            IOLockFree(cand);
-            dtLock = expected;
-        } else {
-            dtLock = cand;
-        }
-    }
-    IOLockLock(dtLock);
-    if (activeExternalHwPinned) {
-        IOLockUnlock(dtLock);
-        return -8;
-    }
-    const bool skipAttach = (activeExternalDisplay != nullptr) || activeExternalAttachInProgress;
-    if (!skipAttach) activeExternalAttachInProgress = true;
-    IOLockUnlock(dtLock);
-    if (skipAttach) return 0;
     IOService *parent = IOService::getResourceService();
     IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
-    if (!parent || !dtParent) {
-        IOLockLock(dtLock);
-        activeExternalAttachInProgress = false;
-        IOLockUnlock(dtLock);
-        OSSafeReleaseNULL(dtParent);
-        return -2;
-    }
+    if (!parent || !dtParent) { OSSafeReleaseNULL(dtParent); return -2; }
     IOService *extDisp = sheng_external_display_allocate();
     IOService *extNub = new IOService;
     int rc = -3;
@@ -723,65 +591,18 @@ extern "C" int sheng_ext_display_attach(void) {
             bool extAttached = false, extStarted = false;
             if (extDt && extDisp->probe(extNub, &extScore) == extDisp) {
                 extAttached = extDisp->attach(extNub);
-                if (extAttached) {
-                    IOLockLock(dtLock);
-                    activeExternalStartingDisplay = extDisp;
-                    activeExternalNub = extNub;
-                    activeExternalParent = parent;
-                    activeExternalDtAttached = extDt;
-                    activeExternalStopRequested = false;
-                    IOLockUnlock(dtLock);
-                    extStarted = extDisp->start(extNub);
-                }
+                if (extAttached) extStarted = extDisp->start(extNub);
             }
-            bool commitOk = false;
             if (extStarted) {
-                IOLockLock(dtLock);
-                if (activeExternalStartingDisplay == extDisp && !activeExternalStopRequested) {
-                    activeExternalStartingDisplay = nullptr;
-                    activeExternalDisplay = extDisp;
-                    activeExternalNub = extNub;
-                    activeExternalParent = parent;
-                    if (activeExternalDtAttached && &sheng_ext_display_is_registered &&
-                        !sheng_ext_display_is_registered(activeExternalDisplay)) {
-                        activeExternalNub->detachFromParent(dtParent, gIODTPlane);
-                        activeExternalDtAttached = false;
-                    }
-                    commitOk = true;
-                } else {
-                    activeExternalStartingDisplay = nullptr;
-                    activeExternalNub = nullptr;
-                    activeExternalParent = nullptr;
-                    activeExternalDtAttached = false;
-                    activeExternalStopRequested = false;
-                }
-                IOLockUnlock(dtLock);
-            }
-            if (commitOk) {
+                activeExternalDisplay = extDisp;
+                activeExternalNub = extNub;
                 extDisp = nullptr;
                 extNub = nullptr;
                 rc = 0;
             } else {
-                bool detachDtHere = false;
-                IOLockLock(dtLock);
-                if (activeExternalStartingDisplay == extDisp) activeExternalStartingDisplay = nullptr;
-                if (activeExternalNub == extNub) {
-                    detachDtHere = activeExternalDtAttached;
-                    activeExternalNub = nullptr;
-                    activeExternalParent = nullptr;
-                    activeExternalDtAttached = false;
-                } else if (!extAttached) {
-                    detachDtHere = extDt;
-                }
-                if (extAttached && (&sheng_ext_display_hw_owned && sheng_ext_display_hw_owned(extDisp))) {
-                    activeExternalHwPinned = true;
-                    activeExternalPinnedDisplay = extDisp;
-                }
-                activeExternalStopRequested = false;
-                IOLockUnlock(dtLock);
                 IOLog("sheng ext: attach failed dt=%u att=%u\n", extDt ? 1u : 0u, extAttached ? 1u : 0u);
                 if (extAttached) extDisp->detach(extNub);
-                if (detachDtHere) extNub->detachFromParent(dtParent, gIODTPlane);
+                if (extDt) extNub->detachFromParent(dtParent, gIODTPlane);
                 extNub->stop(parent);
                 extNub->detach(parent);
                 rc = extDt ? (extAttached ? -6 : -5) : -4;
@@ -792,17 +613,8 @@ extern "C" int sheng_ext_display_attach(void) {
     OSSafeReleaseNULL(extDisp);
     OSSafeReleaseNULL(extNub);
     OSSafeReleaseNULL(dtParent);
-    IOLockLock(dtLock);
-    activeExternalAttachInProgress = false;
-    IOLockUnlock(dtLock);
     return rc;
 }
-#else
-extern "C" bool sheng_ext_display_publish_dt(void) { return false; }
-extern "C" bool sheng_ext_display_unpublish_dt(IOService *) { return false; }
-extern "C" void sheng_ext_display_on_stop(IOService *, bool) {}
-extern "C" int sheng_ext_display_attach(void) { return -1; }
-#endif
 // IOKit's busy services while the registry is not quiet: the network configuration names interfaces only once IOKit is quiet (or after its
 // 240 s limit), and the TimeSync clock manager waits for quiet too, so a service whose matching never ends holds up the network, TimeSync
 // and everything waiting on them (macOS run28: en0 named after 240 s, WindowServer waiting on clocksyncd). Every 10 s for 10 minutes, while
@@ -996,12 +808,10 @@ void native_legacy_display_late_probe(void) {
                             }
                         }
                         finishUnitScalePolicy(true);
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
                         {
                             unsigned dpLvl=0;
                             if(PE_parse_boot_argn("dp",&dpLvl,sizeof dpLvl) && dpLvl>=3u)(void)sheng_ext_display_attach();
                         }
-#endif
                         OSSafeReleaseNULL(displayTreeParent);
                         native_legacy_display_checkpoint();return;
                     }
