@@ -20,6 +20,7 @@ from usb_xhci_abi_check import (  # noqa: E402
     EXPECTED_26C5035R_XHCI,
     generate_xhci_header,
     object_code_symbol_refs,
+    object_has_kext_vtable_supercall,
     pac_discriminator,
     validate_xhci_abi_fixture,
     verify_xhci_iso_filter_object,
@@ -29,7 +30,8 @@ from usb_xhci_abi_check import (  # noqa: E402
 def make_synthetic_macho(symbols: list[tuple[str, int, int]],
                          text_relocs: list[tuple[int, int, int]] | None = None,
                          const_relocs: list[tuple[int, int, int]] | None = None,
-                         include_text: bool = True) -> bytes:
+                         include_text: bool = True,
+                         text_insns: list[int] | None = None) -> bytes:
     """Build a minimal valid 64-bit arm64 Mach-O relocatable object with __TEXT/__text and __DATA_CONST/__const.
 
     Each reloc tuple is (addr, sym_index, r_type).
@@ -38,7 +40,11 @@ def make_synthetic_macho(symbols: list[tuple[str, int, int]],
     const_relocs = const_relocs or []
     sections = []
     if include_text:
-        sections.append(('__text', '__TEXT', b'\x1f\x20\x03\xd5' * 4, 0x80000400, text_relocs))
+        if text_insns is not None:
+            text_bytes = b''.join(struct.pack('<I', insn) for insn in text_insns)
+        else:
+            text_bytes = b'\x1f\x20\x03\xd5' * 4
+        sections.append(('__text', '__TEXT', text_bytes, 0x80000400, text_relocs))
     sections.append(('__const', '__DATA_CONST', b'\x00' * 32, 0x0, const_relocs))
 
     seg_cmd_size = 72 + 80 * len(sections)
@@ -99,6 +105,35 @@ def make_synthetic_macho(symbols: list[tuple[str, int, int]],
     return bytes(out)
 
 
+def enc_adrp(rd: int) -> int:
+    return 0x90000000 | (rd & 0x1f)
+
+
+def enc_ldr64_uimm(rt: int, rn: int, byte_off: int) -> int:
+    assert byte_off % 8 == 0
+    return 0xf9400000 | (((byte_off // 8) & 0xfff) << 10) | ((rn & 0x1f) << 5) | (rt & 0x1f)
+
+
+def enc_add64_imm(rd: int, rn: int, imm12: int, shift12: bool = False) -> int:
+    return 0x91000000 | ((1 if shift12 else 0) << 22) | ((imm12 & 0xfff) << 10) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+
+
+def enc_mov64(rd: int, rm: int) -> int:
+    return 0xaa0003e0 | ((rm & 0x1f) << 16) | (rd & 0x1f)
+
+
+def enc_movk_lsl48(rd: int, imm16: int) -> int:
+    return 0xf2e00000 | ((imm16 & 0xffff) << 5) | (rd & 0x1f)
+
+
+def enc_blraa(rn: int, rm: int) -> int:
+    return 0xd73f0800 | ((rn & 0x1f) << 5) | (rm & 0x1f)
+
+
+def enc_braa(rn: int, rm: int) -> int:
+    return 0xd71f0800 | ((rn & 0x1f) << 5) | (rm & 0x1f)
+
+
 def signed_vtable_word(div: int) -> int:
     """Encode an authenticated IA + addr-div vtable pointer word matching build script check."""
     return (1 << 63) | (1 << 48) | ((div & 0xffff) << 32)
@@ -116,9 +151,11 @@ class TestUsbXhciIsoAbi(unittest.TestCase):
 
     def _valid_object_inputs(self):
         sym = EXPECTED_26C5035R_XHCI['iso_filter_sym']
+        vt_sym = EXPECTED_26C5035R_XHCI['vtable_sym']
         div = EXPECTED_26C5035R_XHCI['iso_filter_div']
         target = EXPECTED_26C5035R_XHCI['iso_filter_target']
-        symbols = [(sym, 0, 1)]
+        vt_addr = EXPECTED_26C5035R_XHCI['vtable_sym_addr']
+        symbols = [(sym, 0, 1), (vt_sym, 0, 1)]
         raw = make_synthetic_macho(
             symbols,
             text_relocs=[(0, 0, 2)],   # ARM64_RELOC_BRANCH26 in __TEXT,__text
@@ -128,8 +165,55 @@ class TestUsbXhciIsoAbi(unittest.TestCase):
         slots = [(int(t, 16), int(d, 16)) for t, d in self.abi26['slots']]
         entries = [(f'__dummy_{i}', signed_vtable_word(d)) for i, (_, d) in enumerate(slots)]
         entries[390] = (sym, signed_vtable_word(div))
-        bindings = {sym: target + self.slide26}
+        bindings = {
+            sym: target + self.slide26,
+            vt_sym: vt_addr + self.slide26,
+        }
         return raw, symbols, entries, bindings
+
+    def _kext_supercall_object(self, slot: int, div: int, *, tail: bool = False,
+                               include_branch: bool = True, loop_hoist_spill: bool = False,
+                               use_pageoff12: bool = False):
+        sym = EXPECTED_26C5035R_XHCI['iso_filter_sym']
+        vt_sym = EXPECTED_26C5035R_XHCI['vtable_sym']
+        symbols = [(sym, 0, 1), (vt_sym, 0, 1)]
+        byte_off = 16 + slot * 8
+        insns = [
+            enc_adrp(8),
+            enc_add64_imm(8, 8, 0) if use_pageoff12 else enc_ldr64_uimm(8, 8, 0),
+        ]
+        if loop_hoist_spill:
+            insns += [
+                enc_ldr64_uimm(9, 8, byte_off),
+                enc_add64_imm(8, 8, byte_off),
+                enc_movk_lsl48(8, div),
+                0xa90027e8,  # stp x8, x9, [sp]
+                0xa94023e9,  # ldp x9, x8, [sp]
+            ]
+            if include_branch:
+                insns.append(enc_blraa(8, 9))
+        else:
+            insns += [
+                enc_add64_imm(9, 8, byte_off),
+                enc_ldr64_uimm(8, 8, byte_off),
+                enc_mov64(17, 9),
+                enc_movk_lsl48(17, div),
+            ]
+            if include_branch:
+                insns.append(enc_braa(8, 17) if tail else enc_blraa(8, 17))
+        insns.append(0xd65f0fff)  # retab
+        relocs = [
+            (0, 1, 3 if use_pageoff12 else 5),  # PAGE21 / GOT_LOAD_PAGE21 __ZTV12AppleUSBXHCI
+            (4, 1, 4 if use_pageoff12 else 6),  # PAGEOFF12 / GOT_LOAD_PAGEOFF12 __ZTV12AppleUSBXHCI
+        ]
+        raw = make_synthetic_macho(
+            symbols,
+            text_relocs=relocs,
+            const_relocs=[(0, 0, 11)],
+            include_text=True,
+            text_insns=insns,
+        )
+        return raw, symbols
 
     def test_26c5035r_and_24a446_production_header_generation(self) -> None:
         hdr26, info26 = generate_xhci_header('26C5035r', self.abi26, self.kc26, self.slide26, self.pure26)
@@ -156,6 +240,25 @@ class TestUsbXhciIsoAbi(unittest.TestCase):
             '26C5035r', self.abi26, self.kc26, self.slide26, self.pure26,
             raw, symbols, entries, bindings,
         )
+
+    def test_valid_arm64e_mkernel_vtable_supercall_passes_verifier(self) -> None:
+        _, _, entries, bindings = self._valid_object_inputs()
+        div = EXPECTED_26C5035R_XHCI['iso_filter_div']
+        for kwargs in (
+            {'tail': False, 'loop_hoist_spill': False, 'use_pageoff12': False},
+            {'tail': True, 'loop_hoist_spill': False, 'use_pageoff12': False},
+            {'tail': False, 'loop_hoist_spill': True, 'use_pageoff12': False},
+            {'tail': False, 'loop_hoist_spill': False, 'use_pageoff12': True},
+        ):
+            raw, symbols = self._kext_supercall_object(390, div, **kwargs)
+            self.assertNotIn(EXPECTED_26C5035R_XHCI['iso_filter_sym'], object_code_symbol_refs(raw, symbols))
+            self.assertTrue(object_has_kext_vtable_supercall(
+                raw, symbols, EXPECTED_26C5035R_XHCI['vtable_sym'], 390, div
+            ))
+            verify_xhci_iso_filter_object(
+                '26C5035r', self.abi26, self.kc26, self.slide26, self.pure26,
+                raw, symbols, entries, bindings,
+            )
 
     def test_negative_counterexamples_all_rejected(self) -> None:
         sym = EXPECTED_26C5035R_XHCI['iso_filter_sym']
@@ -237,12 +340,66 @@ class TestUsbXhciIsoAbi(unittest.TestCase):
                     raw_ok, symbols_ok, bad_addend_entries, bindings_ok,
                 )
 
-        # 9. Wrong bound address in xhci_bindings.
+        # 1c. -mkernel __ZTV12AppleUSBXHCI call targets DIFFERENT slot (391 isochronousInterrupt) -> must reject!
+        raw_wrong_slot, syms_ws = self._kext_supercall_object(391, 0x6921)
+        with self.assertRaisesRegex(ValueError, 'executable __TEXT code'):
+            verify_xhci_iso_filter_object(
+                '26C5035r', self.abi26, self.kc26, self.slide26, self.pure26,
+                raw_wrong_slot, syms_ws, entries_ok, bindings_ok,
+            )
+
+        # 1d. -mkernel slot 390 offset with WRONG PAC diversity -> must reject!
+        raw_wrong_div, syms_wd = self._kext_supercall_object(390, 0x1234)
+        with self.assertRaisesRegex(ValueError, 'executable __TEXT code'):
+            verify_xhci_iso_filter_object(
+                '26C5035r', self.abi26, self.kc26, self.slide26, self.pure26,
+                raw_wrong_div, syms_wd, entries_ok, bindings_ok,
+            )
+
+        # 1e. -mkernel slot 390 + right PAC diversity, but NO blraa/braa before retab -> must reject!
+        raw_no_branch, syms_nb = self._kext_supercall_object(390, EXPECTED_26C5035R_XHCI['iso_filter_div'],
+                                                             include_branch=False)
+        with self.assertRaisesRegex(ValueError, 'executable __TEXT code'):
+            verify_xhci_iso_filter_object(
+                '26C5035r', self.abi26, self.kc26, self.slide26, self.pure26,
+                raw_no_branch, syms_nb, entries_ok, bindings_ok,
+            )
+
+        # 1f. Stray movk #0x6a76 + blraa WITHOUT __ZTV12AppleUSBXHCI+0xc40 dataflow -> must reject!
+        raw_stray = make_synthetic_macho(
+            symbols_ok,
+            text_relocs=[],
+            const_relocs=[(0, 0, 11)],
+            include_text=True,
+            text_insns=[enc_movk_lsl48(17, EXPECTED_26C5035R_XHCI['iso_filter_div']), enc_blraa(8, 17), 0xd65f0fff],
+        )
+        with self.assertRaisesRegex(ValueError, 'executable __TEXT code'):
+            verify_xhci_iso_filter_object(
+                '26C5035r', self.abi26, self.kc26, self.slide26, self.pure26,
+                raw_stray, symbols_ok, entries_ok, bindings_ok,
+            )
+
+        # 9. Wrong bound address in xhci_bindings (iso_flt_sym or __ZTV12AppleUSBXHCI).
+        bad_iso_bind = dict(bindings_ok)
+        bad_iso_bind[sym] = 0xfffffff00b46010c
         with self.assertRaisesRegex(ValueError, 'bound target'):
             verify_xhci_iso_filter_object(
                 '26C5035r', self.abi26, self.kc26, self.slide26, self.pure26,
-                raw_ok, symbols_ok, entries_ok, {sym: 0xfffffff00b46010c},
+                raw_ok, symbols_ok, entries_ok, bad_iso_bind,
             )
+
+        bad_vt_bind = dict(bindings_ok)
+        bad_vt_bind[EXPECTED_26C5035R_XHCI['vtable_sym']] = EXPECTED_26C5035R_XHCI['vtable'] + self.slide26
+        with self.assertRaisesRegex(ValueError, 'bound vtable address'):
+            verify_xhci_iso_filter_object(
+                '26C5035r', self.abi26, self.kc26, self.slide26, self.pure26,
+                raw_ok, symbols_ok, entries_ok, bad_vt_bind,
+            )
+
+        abi_bad_vt = copy.deepcopy(self.abi26)
+        abi_bad_vt['bindings']['__ZTV12AppleUSBXHCI'] = hex(EXPECTED_26C5035R_XHCI['vtable'])
+        with self.assertRaisesRegex(ValueError, 'vtable'):
+            validate_xhci_abi_fixture('26C5035r', abi_bad_vt, self.kc26, self.slide26, self.pure26)
 
     def test_build_script_imports_production_checker_and_porting_toml_valid(self) -> None:
         src = (ROOT / 'scripts/build-gop-legacy-display-27.py').read_text(encoding='utf-8')
